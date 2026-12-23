@@ -119,9 +119,9 @@ Pick the **Lumera** scheme, choose your own team under Signing & Capabilities, a
 ## More free Mac apps from Macloving
 
 - [ColorStill](https://github.com/maclovingapp-org/ColorStill): Pick, tune and keep colors from anywhere on your screen.
-- [Fontwell](https://macloving.app/apps/fontwell): Every font, ready when needed.
+- [Fontwell](https://github.com/maclovingapp-org/Fontwell): Every font, ready when needed.
 - [IconSpace](https://macloving.app/apps/iconspace): Design app icons as editable layers with lit materials, then export everything Xcode needs.
-- [Prismatica](https://macloving.app/apps/prismatica): A color-palette studio for your Mac.
+- [Prismatica](https://github.com/maclovingapp-org/Prismatica): A color-palette studio for your Mac.
 
 See [all apps](https://macloving.app/apps).
 
