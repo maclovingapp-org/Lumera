@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "canvas": { "width": 120, "height": 80, "profile": "sRGB", "depth": 8 },
+  "rootLayers": ["6F1D2C9E-0A51-4C2B-9D1A-7E0B6F9A1001", "6F1D2C9E-0A51-4C2B-9D1A-7E0B6F9A1002"],
+  "layers": [
+    { "id": "6F1D2C9E-0A51-4C2B-9D1A-7E0B6F9A1001", "name": "Background", "hidden": false, "opacityPercent": 75,
+      "blendMode": "normal", "isLocked": false,
+      "content": { "fill": { "_0": { "solid": { "_0": { "red": 0.2, "green": 0.4, "blue": 0.8, "alpha": 1 } } } } } },
+    { "id": "6F1D2C9E-0A51-4C2B-9D1A-7E0B6F9A1002", "name": "Hidden", "hidden": true, "opacityPercent": 100,
+      "blendMode": "multiply", "isLocked": false,
+      "content": { "fill": { "_0": { "solid": { "_0": { "red": 1, "green": 0.5, "blue": 0, "alpha": 1 } } } } } }
+  ]
+}

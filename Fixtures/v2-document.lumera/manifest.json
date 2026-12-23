@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 2,
+  "writer": "Lumera 0.9 (fixture)",
+  "canvas": { "width": 120, "height": 80, "resolution": 300, "colorProfile": { "kind": "displayP3" }, "bitDepth": 8 },
+  "rootLayers": ["7A2E3D0F-1B62-4D3C-8E2B-8F1C7A0B2001", "7A2E3D0F-1B62-4D3C-8E2B-8F1C7A0B2002"],
+  "layers": [
+    { "id": "7A2E3D0F-1B62-4D3C-8E2B-8F1C7A0B2001", "name": "Background", "isVisible": true, "opacity": 0.75,
+      "blendMode": "normal", "isLocked": false,
+      "content": { "fill": { "_0": { "solid": { "_0": { "red": 0.9, "green": 0.9, "blue": 0.9, "alpha": 1 } } } } } },
+    { "id": "7A2E3D0F-1B62-4D3C-8E2B-8F1C7A0B2002", "name": "Hidden", "isVisible": false, "opacity": 1,
+      "blendMode": "screen", "isLocked": true,
+      "content": { "fill": { "_0": { "solid": { "_0": { "red": 0, "green": 0, "blue": 0, "alpha": 1 } } } } } }
+  ],
+  "rasters": [],
+  "assets": [],
+  "swatches": [],
+  "savedSelections": []
+}

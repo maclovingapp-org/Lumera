@@ -1,0 +1,27 @@
+build/
+DerivedData/
+.build/
+Artifacts/VisualQA/*.png
+Artifacts/Release/
+*.xcodeproj/xcuserdata/
+.DS_Store
+
+# Build output, local and secret files
+.swiftpm/
+dist/
+.helper-cache/
+.build-staging/
+.build-tmp/
+xcuserdata/
+*.xcuserstate
+node_modules/
+*.dmg
+*.pkg
+.env
+.env.*
+*.p8
+*.p12
+*.pem
+*.mobileprovision
+*.provisionprofile
+graphify-out/

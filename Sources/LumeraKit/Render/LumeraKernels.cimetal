@@ -1,0 +1,404 @@
+// Lumera Core Image kernels. Compiled at runtime with CIKernel.kernels(withMetalString:);
+// every kernel is marked [[ stitchable ]] as that API requires.
+#include <metal_stdlib>
+#include <CoreImage/CoreImage.h>
+using namespace metal;
+
+namespace lumera {
+    inline float lum(float3 c) { return dot(c, float3(0.3, 0.59, 0.11)); }
+    inline float3 clipColor(float3 c) {
+        float l = lum(c), n = min(c.r, min(c.g, c.b)), x = max(c.r, max(c.g, c.b));
+        if (n < 0.0) c = l + (c - l) * l / max(l - n, 1e-5);
+        if (x > 1.0) c = l + (c - l) * (1.0 - l) / max(x - l, 1e-5);
+        return c;
+    }
+    inline float3 setLum(float3 c, float l) { return clipColor(c + (l - lum(c))); }
+    inline float sat(float3 c) { return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b)); }
+    inline float3 setSat(float3 c, float s) {
+        float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));
+        float3 r = float3(0.0);
+        if (mx > mn) r = (c - mn) * s / (mx - mn);
+        return r;
+    }
+    inline float colorDodge(float b, float s) { if (b <= 0.0) return 0.0; if (s >= 1.0) return 1.0; return min(1.0, b / (1.0 - s)); }
+    inline float colorBurn(float b, float s) { if (b >= 1.0) return 1.0; if (s <= 0.0) return 0.0; return 1.0 - min(1.0, (1.0 - b) / s); }
+    inline float softLight(float b, float s) {
+        if (s <= 0.5) return b - (1.0 - 2.0 * s) * b * (1.0 - b);
+        float d = b <= 0.25 ? ((16.0 * b - 12.0) * b + 4.0) * b : sqrt(b);
+        return b + (2.0 * s - 1.0) * (d - b);
+    }
+    inline float hardLight(float b, float s) { return s <= 0.5 ? b * 2.0 * s : b + (2.0 * s - 1.0) - b * (2.0 * s - 1.0); }
+    inline float vividLight(float b, float s) { return s <= 0.5 ? colorBurn(b, 2.0 * s) : colorDodge(b, 2.0 * (s - 0.5)); }
+
+    float3 blendSeparable(int mode, float3 b, float3 s) {
+        switch (mode) {
+            case 2: return min(b, s);                                  // darken
+            case 3: return b * s;                                      // multiply
+            case 4: return float3(colorBurn(b.r, s.r), colorBurn(b.g, s.g), colorBurn(b.b, s.b));
+            case 5: return max(b + s - 1.0, 0.0);                      // linear burn
+            case 6: return (s.r + s.g + s.b) < (b.r + b.g + b.b) ? s : b; // darker color
+            case 7: return max(b, s);                                  // lighten
+            case 8: return b + s - b * s;                              // screen
+            case 9: return float3(colorDodge(b.r, s.r), colorDodge(b.g, s.g), colorDodge(b.b, s.b));
+            case 10: return min(b + s, 1.0);                           // linear dodge (add)
+            case 11: return (s.r + s.g + s.b) > (b.r + b.g + b.b) ? s : b; // lighter color
+            case 12: return float3(hardLight(s.r, b.r), hardLight(s.g, b.g), hardLight(s.b, b.b)); // overlay
+            case 13: return float3(softLight(b.r, s.r), softLight(b.g, s.g), softLight(b.b, s.b));
+            case 14: return float3(hardLight(b.r, s.r), hardLight(b.g, s.g), hardLight(b.b, s.b));
+            case 15: return float3(vividLight(b.r, s.r), vividLight(b.g, s.g), vividLight(b.b, s.b));
+            case 16: return clamp(b + 2.0 * s - 1.0, 0.0, 1.0);        // linear light
+            case 17: return float3(s.r <= 0.5 ? min(b.r, 2.0 * s.r) : max(b.r, 2.0 * s.r - 1.0),
+                                   s.g <= 0.5 ? min(b.g, 2.0 * s.g) : max(b.g, 2.0 * s.g - 1.0),
+                                   s.b <= 0.5 ? min(b.b, 2.0 * s.b) : max(b.b, 2.0 * s.b - 1.0)); // pin light
+            case 18: return step(1.0, b + s);                           // hard mix
+            case 19: return abs(b - s);                                 // difference
+            case 20: return b + s - 2.0 * b * s;                        // exclusion
+            case 21: return max(b - s, 0.0);                            // subtract
+            case 22: return float3(s.r <= 0.0 ? 1.0 : min(1.0, b.r / s.r), s.g <= 0.0 ? 1.0 : min(1.0, b.g / s.g), s.b <= 0.0 ? 1.0 : min(1.0, b.b / s.b));
+            case 23: return setLum(setSat(s, sat(b)), lum(b));          // hue
+            case 24: return setLum(setSat(b, sat(s)), lum(b));          // saturation
+            case 25: return setLum(s, lum(b));                          // color
+            case 26: return setLum(b, lum(s));                          // luminosity
+            default: return s;
+        }
+    }
+
+    inline float hash(float2 p) { return fract(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
+}
+
+using namespace coreimage;
+
+    /// Composites `source` over `backdrop` using a blend mode (W3C compositing formulas).
+    /// Inputs are premultiplied; `opacity` scales source alpha.
+    [[ stitchable ]] float4 lumeraBlend(sample_t backdrop, sample_t source, float mode, float opacity, destination dest) {
+        int m = int(mode + 0.5);
+        float4 s = source * opacity;
+        float4 b = backdrop;
+        if (m == 0) { return s + b * (1.0 - s.a); }
+        if (m == 1) { // dissolve: per-pixel random coverage
+            float r = lumera::hash(floor(dest.coord()));
+            if (s.a <= 0.0 || r > s.a) return b;
+            float4 so = float4(s.rgb / s.a, 1.0);
+            return so;
+        }
+        float as = s.a, ab = b.a;
+        if (as <= 0.0) return b;
+        float3 cs = clamp(s.rgb / max(as, 1e-6), 0.0, 1.0);
+        float3 cb = ab > 0.0 ? clamp(b.rgb / ab, 0.0, 1.0) : float3(0.0);
+        float3 bl = lumera::blendSeparable(m, cb, cs);
+        float3 co = s.rgb * (1.0 - ab) + b.rgb * (1.0 - as) + as * ab * bl;
+        float ao = as + ab * (1.0 - as);
+        return float4(co, ao);
+    }
+
+    /// Multiplies a premultiplied image by a mask's coverage. `inverted` flips the mask;
+    /// `density` (0…1) controls how much the mask hides.
+    [[ stitchable ]] float4 lumeraApplyMask(sample_t src, sample_t mask, float density, float inverted) {
+        float m = mask.r;
+        if (inverted > 0.5) m = 1.0 - m;
+        float k = mix(1.0, m, density);
+        return src * k;
+    }
+
+    /// Cross-fades between `a` and `b` by mask × amount (adjustment layers, fades).
+    [[ stitchable ]] float4 lumeraMixByMask(sample_t a, sample_t b, sample_t mask, float amount) {
+        return mix(a, b, clamp(mask.r * amount, 0.0, 1.0));
+    }
+
+    /// Keeps `b` only where `a` has coverage (clipping masks): scales b by a's alpha.
+    [[ stitchable ]] float4 lumeraClipTo(sample_t base, sample_t layer) { return layer * base.a; }
+
+    /// Weight map for luminosity-constrained adjustments.
+    [[ stitchable ]] float4 lumeraLuminosityWeight(sample_t src, float lo, float hi, float feather) {
+        float a = src.a;
+        float3 c = a > 0.0 ? src.rgb / a : float3(0.0);
+        float l = dot(c, float3(0.2126, 0.7152, 0.0722));
+        float f = max(feather, 1e-4);
+        float w = smoothstep(lo - f, lo + f, l) * (1.0 - smoothstep(hi - f, hi + f, l));
+        return float4(w, w, w, 1.0);
+    }
+
+    /// Weight map for color-range-constrained adjustments.
+    [[ stitchable ]] float4 lumeraColorRangeWeight(sample_t src, float4 target, float tolerance, float feather) {
+        float a = src.a;
+        float3 c = a > 0.0 ? src.rgb / a : float3(0.0);
+        float d = distance(c, target.rgb);
+        float w = 1.0 - smoothstep(tolerance, tolerance + max(feather, 1e-4), d);
+        return float4(w, w, w, 1.0);
+    }
+
+    /// Gradient fill. `kind`: 0 linear, 1 radial, 2 angle, 3 reflected, 4 diamond.
+    /// Samples a 256×1 color ramp.
+    [[ stitchable ]] float4 lumeraGradient(coreimage::sampler ramp, float2 start, float2 end, float kind, destination dest) {
+        float2 p = dest.coord();
+        float2 d = end - start;
+        float len = max(length(d), 1e-4);
+        float t;
+        int k = int(kind + 0.5);
+        if (k == 0) { t = dot(p - start, d) / (len * len); }
+        else if (k == 1) { t = length(p - start) / len; }
+        else if (k == 2) { float2 v = p - start; float a = atan2(v.y, v.x) - atan2(d.y, d.x); t = fract(a / 6.2831853); }
+        else if (k == 3) { t = abs(dot(p - start, d) / (len * len)); }
+        else { float2 v = p - start; float2 u = d / len; float2 w = float2(-u.y, u.x); t = (abs(dot(v, u)) + abs(dot(v, w))) / len; }
+        t = clamp(t, 0.0, 1.0);
+        return ramp.sample(ramp.transform(float2(t * 255.0 + 0.5, 0.5)));
+    }
+
+    /// Liquify: displaces source lookups by a vector field (dx, dy in r, g; pixels).
+    [[ stitchable ]] float4 lumeraDisplace(coreimage::sampler src, coreimage::sampler field, float strength, destination dest) {
+        float2 p = dest.coord();
+        float4 f = field.sample(field.transform(p));
+        float2 q = p + f.rg * strength;
+        return src.sample(src.transform(q));
+    }
+
+    /// Levels: input black/white, gamma, output black/white (per-channel RGB).
+    [[ stitchable ]] float4 lumeraLevels(sample_t s, float inBlack, float inWhite, float gamma, float outBlack, float outWhite) {
+        float a = s.a;
+        if (a <= 0.0) return s;
+        float3 c = s.rgb / a;
+        c = clamp((c - inBlack) / max(inWhite - inBlack, 1e-4), 0.0, 1.0);
+        c = pow(c, float3(1.0 / max(gamma, 1e-3)));
+        c = outBlack + c * (outWhite - outBlack);
+        return float4(c * a, a);
+    }
+
+    /// Lift / gamma / gain color grading (per channel, in gamma space).
+    [[ stitchable ]] float4 lumeraLiftGammaGain(sample_t s, float4 lift, float4 gamma, float4 gain) {
+        float a = s.a;
+        if (a <= 0.0) return s;
+        float3 c = s.rgb / a;
+        c = gain.rgb * (c + lift.rgb * (1.0 - c));
+        c = pow(max(c, 0.0), 1.0 / max(gamma.rgb, float3(1e-3)));
+        return float4(c * a, a);
+    }
+
+    /// Color balance: shifts shadows / midtones / highlights along the RGB axes.
+    [[ stitchable ]] float4 lumeraColorBalance(sample_t s, float4 shadows, float4 mids, float4 highs, float preserveLum) {
+        float a = s.a;
+        if (a <= 0.0) return s;
+        float3 c = s.rgb / a;
+        float l = dot(c, float3(0.2126, 0.7152, 0.0722));
+        float ws = clamp(1.0 - l * 3.0, 0.0, 1.0);
+        float wh = clamp(l * 3.0 - 2.0, 0.0, 1.0);
+        float wm = 1.0 - ws - wh;
+        float3 r = c + shadows.rgb * ws * 0.5 + mids.rgb * wm * 0.5 + highs.rgb * wh * 0.5;
+        r = clamp(r, 0.0, 1.0);
+        if (preserveLum > 0.5) { float l2 = dot(r, float3(0.2126, 0.7152, 0.0722)); r = clamp(r + (l - l2), 0.0, 1.0); }
+        return float4(r * a, a);
+    }
+
+    /// Selective color: adjusts CMYK amounts within a hue family. `family` 0–8:
+    /// reds, yellows, greens, cyans, blues, magentas, whites, neutrals, blacks.
+    [[ stitchable ]] float4 lumeraSelectiveColor(sample_t s, float family, float4 cmyk, float relative) {
+        float a = s.a;
+        if (a <= 0.0) return s;
+        float3 c = s.rgb / a;
+        float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));
+        int f = int(family + 0.5);
+        float w = 0.0;
+        if (f <= 5) {
+            float3 hues[6] = { float3(1,0,0), float3(1,1,0), float3(0,1,0), float3(0,1,1), float3(0,0,1), float3(1,0,1) };
+            float3 h = mx > mn ? (c - mn) / (mx - mn) : float3(0.0);
+            w = max(0.0, 1.0 - distance(h, hues[f])) * (mx - mn);
+        } else if (f == 6) { w = clamp((mn - 0.5) * 2.0, 0.0, 1.0); }
+        else if (f == 7) { w = 1.0 - abs(mx + mn - 1.0) - (mx - mn); w = clamp(w, 0.0, 1.0); }
+        else { w = clamp((0.5 - mx) * 2.0, 0.0, 1.0); }
+        float3 cmy = 1.0 - c;
+        bool rel = relative > 0.5;
+        float3 adj = rel ? cmyk.rgb * cmy : cmyk.rgb;
+        float kAdj = rel ? cmyk.a * (1.0 - mx) : cmyk.a;
+        cmy = clamp(cmy + (adj + kAdj) * w, 0.0, 1.0);
+        return float4((1.0 - cmy) * a, a);
+    }
+
+    /// Vibrance: boosts saturation of less-saturated colors more.
+    [[ stitchable ]] float4 lumeraVibrance(sample_t s, float amount) {
+        float a = s.a;
+        if (a <= 0.0) return s;
+        float3 c = s.rgb / a;
+        float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));
+        float satv = mx - mn;
+        float l = dot(c, float3(0.2126, 0.7152, 0.0722));
+        float k = amount * (1.0 - satv);
+        c = clamp(l + (c - l) * (1.0 + k), 0.0, 1.0);
+        return float4(c * a, a);
+    }
+
+    /// Replace color: shifts hue/saturation/lightness of pixels near a target color.
+    [[ stitchable ]] float4 lumeraReplaceColor(sample_t s, float4 target, float tolerance, float hueShift, float satShift, float lightShift) {
+        float a = s.a;
+        if (a <= 0.0) return s;
+        float3 c = s.rgb / a;
+        float d = distance(c, target.rgb);
+        float w = 1.0 - smoothstep(tolerance * 0.6, tolerance, d);
+        if (w <= 0.0) return s;
+        // RGB -> HSL
+        float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));
+        float l = (mx + mn) * 0.5, h = 0.0, sat = 0.0;
+        float dd = mx - mn;
+        if (dd > 1e-5) {
+            sat = l > 0.5 ? dd / (2.0 - mx - mn) : dd / (mx + mn);
+            if (mx == c.r) h = (c.g - c.b) / dd + (c.g < c.b ? 6.0 : 0.0);
+            else if (mx == c.g) h = (c.b - c.r) / dd + 2.0;
+            else h = (c.r - c.g) / dd + 4.0;
+            h /= 6.0;
+        }
+        h = fract(h + hueShift); sat = clamp(sat + satShift, 0.0, 1.0); l = clamp(l + lightShift, 0.0, 1.0);
+        float q = l < 0.5 ? l * (1.0 + sat) : l + sat - l * sat, p = 2.0 * l - q;
+        float3 t = float3(h + 1.0/3.0, h, h - 1.0/3.0);
+        float3 r;
+        for (int i = 0; i < 3; i++) {
+            float tt = fract(t[i]);
+            r[i] = tt < 1.0/6.0 ? p + (q - p) * 6.0 * tt : (tt < 0.5 ? q : (tt < 2.0/3.0 ? p + (q - p) * (2.0/3.0 - tt) * 6.0 : p));
+        }
+        return float4(mix(c, r, w) * a, a);
+    }
+
+    /// Remove color: converts pixels near `target` to transparency (color-to-alpha).
+    [[ stitchable ]] float4 lumeraRemoveColor(sample_t s, float4 target, float tolerance, float softness) {
+        float a = s.a;
+        if (a <= 0.0) return s;
+        float3 c = s.rgb / a;
+        float d = distance(c, target.rgb);
+        float k = smoothstep(tolerance, tolerance + max(softness, 1e-4), d);
+        return s * k;
+    }
+
+    /// Soft-proof gamut warning: highlights pixels outside 0…1 after conversion.
+    [[ stitchable ]] float4 lumeraGamutWarning(sample_t converted, sample_t original, float4 warnColor) {
+        float3 c = converted.a > 0.0 ? converted.rgb / converted.a : float3(0.0);
+        bool out = any(c < -0.002) || any(c > 1.002);
+        return out ? float4(warnColor.rgb * original.a, original.a) : original;
+    }
+
+    /// Debanding: adds triangular-PDF dither sized to one 8-bit step.
+    [[ stitchable ]] float4 lumeraDither(sample_t s, float amount, destination dest) {
+        float2 p = dest.coord();
+        float n = lumera::hash(p) + lumera::hash(p + 17.13) - 1.0;
+        return float4(s.rgb + n * amount / 255.0 * s.a, s.a);
+    }
+
+    /// Channel mixer: each output channel is a weighted sum of inputs plus a constant.
+    [[ stitchable ]] float4 lumeraChannelMix(sample_t s, float4 red, float4 green, float4 blue, float monochrome) {
+        float a = s.a;
+        if (a <= 0.0) return s;
+        float3 c = s.rgb / a;
+        float3 r = float3(dot(c, red.rgb) + red.a, dot(c, green.rgb) + green.a, dot(c, blue.rgb) + blue.a);
+        if (monochrome > 0.5) r = float3(r.r);
+        return float4(clamp(r, 0.0, 1.0) * a, a);
+    }
+
+    /// Fade: pulls blacks up and whites down (matte look).
+    [[ stitchable ]] float4 lumeraFade(sample_t s, float amount) {
+        float a = s.a;
+        if (a <= 0.0) return s;
+        float3 c = s.rgb / a;
+        c = mix(c, c * 0.84 + 0.1, amount);
+        return float4(c * a, a);
+    }
+
+    /// Black point / whites / blacks tone shaping in gamma space.
+    [[ stitchable ]] float4 lumeraTone(sample_t s, float blackPoint, float whites, float blacks) {
+        float a = s.a;
+        if (a <= 0.0) return s;
+        float3 c = s.rgb / a;
+        c = clamp((c - blackPoint) / max(1.0 - blackPoint, 1e-3), 0.0, 1.0);
+        float3 hw = smoothstep(0.5, 1.0, c);
+        float3 lb = 1.0 - smoothstep(0.0, 0.5, c);
+        c = c + whites * 0.25 * hw * (1.0 - c) * 2.0 + blacks * 0.25 * lb * c * 2.0;
+        return float4(clamp(c, 0.0, 1.0) * a, a);
+    }
+
+    /// Dehaze using a dark-channel estimate: J = (I - A(1 - t)) / t.
+    [[ stitchable ]] float4 lumeraDehaze(sample_t s, sample_t dark, float amount, float4 atmosphere) {
+        float a = s.a;
+        if (a <= 0.0) return s;
+        float3 c = s.rgb / a;
+        float t = clamp(1.0 - amount * 0.95 * dark.r, 0.1, 1.0);
+        float3 j = (c - atmosphere.rgb * (1.0 - t)) / t;
+        return float4(clamp(j, 0.0, 1.0) * a, a);
+    }
+
+    /// Minimum of RGB (dark channel before spatial minimum filtering).
+    [[ stitchable ]] float4 lumeraMinChannel(sample_t s) {
+        float a = s.a;
+        float3 c = a > 0.0 ? s.rgb / a : float3(1.0);
+        float m = min(c.r, min(c.g, c.b));
+        return float4(m, m, m, 1.0);
+    }
+
+    /// Edge-preserving (bilateral) blur. Samples a disc of `radius` pixels; `sigmaR` is the
+    /// range sigma in color units. Sample count is capped for interactive performance.
+    [[ stitchable ]] float4 lumeraBilateral(coreimage::sampler src, float radius, float sigmaR, destination dest) {
+        float2 p = dest.coord();
+        float4 center = src.sample(src.transform(p));
+        float3 cc = center.a > 0.0 ? center.rgb / center.a : float3(0.0);
+        float step = max(1.0, radius / 6.0);
+        float4 acc = float4(0.0);
+        float wsum = 0.0;
+        float sr2 = 2.0 * sigmaR * sigmaR + 1e-5;
+        float ss2 = 2.0 * (radius * 0.5) * (radius * 0.5) + 1e-5;
+        for (float dy = -radius; dy <= radius; dy += step) {
+            for (float dx = -radius; dx <= radius; dx += step) {
+                float d2 = dx * dx + dy * dy;
+                if (d2 > radius * radius) continue;
+                float4 s = src.sample(src.transform(p + float2(dx, dy)));
+                float3 sc = s.a > 0.0 ? s.rgb / s.a : float3(0.0);
+                float3 dc = sc - cc;
+                float w = exp(-d2 / ss2 - dot(dc, dc) / sr2);
+                acc += s * w;
+                wsum += w;
+            }
+        }
+        return wsum > 0.0 ? acc / wsum : center;
+    }
+
+    /// High pass: original minus blur, centered on mid gray.
+    [[ stitchable ]] float4 lumeraHighPass(sample_t orig, sample_t blur) {
+        float a = orig.a;
+        if (a <= 0.0) return orig;
+        float3 o = orig.rgb / a;
+        float3 b = blur.a > 0.0 ? blur.rgb / blur.a : o;
+        float3 h = clamp(o - b + 0.5, 0.0, 1.0);
+        return float4(h * a, a);
+    }
+
+    /// Chroma key: removes pixels near the key color's chroma; suppresses spill.
+    [[ stitchable ]] float4 lumeraChromaKey(sample_t s, float4 key, float tolerance, float softness, float spill) {
+        float a = s.a;
+        if (a <= 0.0) return s;
+        float3 c = s.rgb / a;
+        float3 yuvC = float3(dot(c, float3(0.299, 0.587, 0.114)), dot(c, float3(-0.169, -0.331, 0.5)), dot(c, float3(0.5, -0.419, -0.081)));
+        float3 yuvK = float3(dot(key.rgb, float3(0.299, 0.587, 0.114)), dot(key.rgb, float3(-0.169, -0.331, 0.5)), dot(key.rgb, float3(0.5, -0.419, -0.081)));
+        float d = distance(yuvC.yz, yuvK.yz);
+        float k = smoothstep(tolerance, tolerance + max(softness, 1e-4), d);
+        // Spill suppression: pull the key's dominant channel toward the average of the others.
+        if (spill > 0.0) {
+            if (key.g >= key.r && key.g >= key.b) { float lim = (c.r + c.b) * 0.5; c.g = mix(c.g, min(c.g, lim), spill); }
+            else if (key.b >= key.r) { float lim = (c.r + c.g) * 0.5; c.b = mix(c.b, min(c.b, lim), spill); }
+            else { float lim = (c.g + c.b) * 0.5; c.r = mix(c.r, min(c.r, lim), spill); }
+        }
+        float na = a * k;
+        return float4(c * na, na);
+    }
+
+    /// Procedural star field.
+    [[ stitchable ]] float4 lumeraStarField(float density, float seed, float4 color, destination dest) {
+        float2 p = dest.coord();
+        float2 cell = floor(p / 8.0);
+        float r = lumera::hash(cell + seed);
+        if (r > density) return float4(0.0);
+        float2 center = cell * 8.0 + float2(lumera::hash(cell + seed + 1.7), lumera::hash(cell + seed + 3.1)) * 8.0;
+        float size = 0.4 + lumera::hash(cell + seed + 5.3) * 1.4;
+        float d = distance(p, center);
+        float b = clamp(1.0 - d / size, 0.0, 1.0);
+        b = b * b * (0.5 + lumera::hash(cell + seed + 7.9) * 0.5);
+        return float4(color.rgb * b, b);
+    }
+
+    /// Transparency checkerboard in destination space.
+    [[ stitchable ]] float4 lumeraCheckerboard(float size, float4 c1, float4 c2, destination dest) {
+        float2 p = floor(dest.coord() / max(size, 1.0));
+        return fmod(p.x + p.y, 2.0) < 1.0 ? c1 : c2;
+    }
