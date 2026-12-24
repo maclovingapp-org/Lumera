@@ -44,7 +44,12 @@ final class PresetStore {
 
     func load() {
         guard let d = try? Data(contentsOf: Self.fileURL) else { return }
-        do { user = try JSONDecoder().decode(UserData.self, from: d) } catch { lastError = error.localizedDescription }
+        do { user = try JSONDecoder().decode(UserData.self, from: d) } catch {
+            lastError = error.localizedDescription
+            // The next save would replace the file, so keep what couldn't be read.
+            let stamp = Int(Date().timeIntervalSince1970)
+            try? FileManager.default.moveItem(at: Self.fileURL, to: Self.fileURL.deletingLastPathComponent().appendingPathComponent("Presets-unreadable-\(stamp).json"))
+        }
     }
 
     func save() {

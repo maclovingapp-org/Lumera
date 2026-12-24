@@ -45,10 +45,8 @@ public final class AssetStore: Sendable {
             switch payload(for: record.id) {
             case .file(let url): return url
             case .data(let d):
-                let dir = FileManager.default.temporaryDirectory.appendingPathComponent("LumeraAssets", isDirectory: true)
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let url = dir.appendingPathComponent("\(record.id.uuidString)-\(filename)")
-                if !FileManager.default.fileExists(atPath: url.path) { try d.write(to: url, options: .atomic) }
+                let url = try AssetStaging.newFile(named: filename)
+                try d.write(to: url, options: .atomic)
                 set(.file(url), for: record.id)
                 return url
             case nil: throw LumeraError.missingLinkedAsset(name: record.displayName)

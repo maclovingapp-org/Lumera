@@ -141,7 +141,11 @@ public struct ParamSet: Codable, Hashable, Sendable {
         set { values[key] = newValue }
     }
 
-    public func number(_ key: String, _ fallback: Double = 0) -> Double { values[key]?.number ?? fallback }
+    public func number(_ key: String, _ fallback: Double = 0) -> Double {
+        // Documents and presets can hold any number; effects turn some into counts and sizes.
+        guard let v = values[key]?.number, v.isFinite else { return fallback }
+        return min(max(v, -1e9), 1e9)
+    }
     public func bool(_ key: String, _ fallback: Bool = false) -> Bool { values[key]?.bool ?? fallback }
     public func color(_ key: String, _ fallback: LColor = .black) -> LColor { values[key]?.color ?? fallback }
     public func point(_ key: String, _ fallback: CGPoint = .zero) -> CGPoint { values[key]?.point ?? fallback }

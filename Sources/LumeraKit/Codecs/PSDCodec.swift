@@ -58,7 +58,9 @@ public enum PSDCodec {
         var p = 0
         let limit: Int
         init(_ d: Data) { self.d = d; limit = d.count }
-        mutating func need(_ n: Int) throws { guard n >= 0, p + n <= limit else { throw LumeraError.malformedInput(format: "PSD", detail: String(localized: "unexpected end of file")) } }
+        mutating func need(_ n: Int) throws { guard n >= 0, p >= 0, p <= limit, n <= limit - p else { throw LumeraError.malformedInput(format: "PSD", detail: String(localized: "unexpected end of file")) } }
+        /// End of a section of `n` bytes starting here, kept inside the file.
+        func end(_ n: Int) -> Int { n >= 0 && p <= limit && n <= limit - p ? p + n : limit }
         mutating func u8() throws -> UInt8 { try need(1); defer { p += 1 }; return d[d.startIndex + p] }
         mutating func u16() throws -> Int { try need(2); return Int(d.readBE(UInt16.self, at: &p)) }
         mutating func i16() throws -> Int { try need(2); return Int(Int16(bitPattern: d.readBE(UInt16.self, at: &p))) }
@@ -104,7 +106,7 @@ public enum PSDCodec {
         try r.skip(try r.u32())
         // Image resources.
         let resLen = try r.u32()
-        let resEnd = r.p + resLen
+        let resEnd = r.end(resLen)
         var icc: Data?; var dpi = 72.0
         while r.p + 12 <= resEnd {
             guard try r.sig() == "8BIM" else { break }
@@ -114,17 +116,16 @@ public enum PSDCodec {
             let start = r.p
             if id == 1039 { icc = try r.bytes(size) }
             else if id == 1005, size >= 4 { dpi = Double(try r.u32()) / 65536.0 }
-            r.p = start + size + (size % 2)
-            if r.p > resEnd { break }
+            r.p = min(start + size + (size % 2), resEnd)
         }
         r.p = resEnd
         // Layer and mask information.
         let lmLen = isPSB ? try r.u64() : try r.u32()
-        let lmEnd = r.p + lmLen
+        let lmEnd = r.end(lmLen)
         var layers: [Layer] = []
         if lmLen > 0 {
             let liLen = isPSB ? try r.u64() : try r.u32()
-            let liEnd = r.p + liLen
+            let liEnd = r.end(liLen)
             if liLen > 0 {
                 var count = try r.i16()
                 count = abs(count)
@@ -144,7 +145,7 @@ public enum PSDCodec {
                     let flags = try r.u8()
                     try r.skip(1)
                     let extraLen = try r.u32()
-                    let extraEnd = r.p + extraLen
+                    let extraEnd = r.end(extraLen)
                     // Layer mask data.
                     let maskLen = try r.u32()
                     var maskRect: IntRect?
@@ -195,25 +196,29 @@ public enum PSDCodec {
                                       pixels: nil, mask: nil, kind: kind, unsupportedFeatures: unsupported)
                     recs.append(Rec(layer: layer, channels: chans, maskRect: maskRect, maskDefault: maskDefault))
                 }
-                // Channel image data.
+                // Channel image data. Headers can claim any size, so decoded pixels get a budget.
+                var budget = Int(clamping: ProcessInfo.processInfo.physicalMemory)
                 for i in recs.indices {
                     let rect = recs[i].layer.rect
                     var planes: [Int: [Float]] = [:]
                     for (cid, len) in recs[i].channels {
-                        let chEnd = r.p + len
+                        let chEnd = r.end(len)
                         let isMask = cid == -2
                         let cr = isMask ? (recs[i].maskRect ?? .zero) : rect
-                        if len >= 2, cr.width > 0, cr.height > 0 {
+                        if len >= 2, cr.width > 0, cr.height > 0, cr.width <= 300_000, cr.height <= 300_000 {
                             if let plane = try? decodeChannel(&r, width: cr.width, height: cr.height, depth: depth, length: len - 2, psb: isPSB) { planes[cid] = plane }
                         }
                         r.p = chEnd
                     }
-                    if rect.width > 0, rect.height > 0 {
-                        recs[i].layer.pixels = assemble(planes: planes, width: rect.width, height: rect.height, mode: mode, alphaID: -1)
+                    // A layer without a readable color channel keeps no pixels.
+                    if planes.keys.contains(where: { $0 >= -1 }) {
+                        budget -= rect.area * (depth <= 8 ? 4 : 8)
+                        guard budget > 0 else { throw LumeraError.dimensionsTooLarge(width: rect.width, height: rect.height, limit: RenderDevice.shared.maxCanvasDimension) }
+                        recs[i].layer.pixels = assemble(planes: planes, width: rect.width, height: rect.height, mode: mode, alphaID: -1, layout: depth <= 8 ? .rgba8 : .rgba16f)
                     }
                     if let mr = recs[i].maskRect, mr.width > 0, mr.height > 0, let mp = planes[-2] {
                         var mb = PixelBuffer(width: mr.width, height: mr.height, layout: .gray8)
-                        mb.withMutableBytes { p in let b = p.assumingMemoryBound(to: UInt8.self); for j in 0..<mp.count { b[j] = UInt8(min(max(mp[j], 0), 1) * 255) } }
+                        mb.withMutableBytes { p in let b = p.assumingMemoryBound(to: UInt8.self); for j in 0..<mp.count { b[j] = UInt8(min(max(mp[j], 0), 1) * 255 + 0.5) } }
                         recs[i].layer.mask = (mb, mr, recs[i].maskDefault)
                     }
                     if !recs[i].layer.unsupportedFeatures.isEmpty {
@@ -231,7 +236,7 @@ public enum PSDCodec {
             let compression = try r.u16()
             composite = try? decodeMerged(&r, width: width, height: height, channels: channels, depth: depth, compression: compression, mode: mode, psb: isPSB)
         }
-        return Document(width: width, height: height, depth: depth, colorMode: mode, layers: layers, composite: composite, iccProfile: icc, resolution: dpi, warnings: warnings)
+        return Document(width: width, height: height, depth: depth, colorMode: mode, layers: layers, composite: composite, iccProfile: icc, resolution: dpi > 0 && dpi < 10_000 ? dpi : 72, warnings: warnings)
     }
 
     static func decodeChannel(_ r: inout Reader, width: Int, height: Int, depth: Int, length: Int, psb: Bool) throws -> [Float] {
@@ -242,50 +247,60 @@ public enum PSDCodec {
     static func decodePlane(_ r: inout Reader, width: Int, height: Int, depth: Int, compression: Int, byteCounts: [Int]?, length: Int, psb: Bool) throws -> [Float] {
         let bpc = depth == 1 ? 1 : depth / 8
         let rowBytes = depth == 1 ? (width + 7) / 8 : width * bpc
-        var raw = Data(count: rowBytes * height)
+        // Check that the data can fill the plane before allocating it: PackBits expands at most
+        // 128 pixels from 2 bytes, zlib at most about 1032:1.
+        let available = r.limit - min(r.p, r.limit), size = rowBytes * height
+        let ratio = compression == 0 ? 1 : (compression == 1 ? 64 : 1100)
+        guard size / ratio <= available else { throw LumeraError.malformedInput(format: "PSD", detail: "channel size") }
+        var raw: Data
         switch compression {
         case 0:
-            raw = try r.bytes(rowBytes * height)
+            raw = try r.bytes(size)
         case 1:
             var counts = byteCounts ?? []
-            if byteCounts == nil { for _ in 0..<height { counts.append(psb ? try r.u32() : try r.u16()) } }
-            var out = Data(capacity: rowBytes * height)
-            for c in counts {
-                let packed = try r.bytes(c)
-                out.append(try unpackBits(packed, expected: rowBytes))
+            if byteCounts == nil { counts.reserveCapacity(height); for _ in 0..<height { counts.append(psb ? try r.u32() : try r.u16()) } }
+            raw = Data(count: size)
+            for (y, c) in counts.prefix(height).enumerated() {
+                try r.need(c)
+                let from = r.p
+                let ok = raw.withUnsafeMutableBytes { dst in
+                    r.d.withUnsafeBytes { src in
+                        unpackBits(UnsafeRawBufferPointer(rebasing: src[from..<(from + c)]), into: UnsafeMutableRawBufferPointer(rebasing: dst[(y * rowBytes)..<((y + 1) * rowBytes)]))
+                    }
+                }
+                guard ok else { throw LumeraError.malformedInput(format: "PSD", detail: "RLE") }
+                r.p += c
             }
-            raw = out
         case 2, 3:
             let z = try r.bytes(length)
-            guard let inflated = inflate(z, expected: rowBytes * height) else { throw LumeraError.malformedInput(format: "PSD", detail: "zip") }
+            guard let inflated = inflate(z, expected: size) else { throw LumeraError.malformedInput(format: "PSD", detail: "zip") }
             raw = inflated
             if compression == 3 { unpredict(&raw, width: width, height: height, bpc: bpc) }
         default:
             throw LumeraError.malformedInput(format: "PSD", detail: String(localized: "unknown compression \(compression)"))
         }
-        guard raw.count >= rowBytes * height else { throw LumeraError.malformedInput(format: "PSD", detail: "channel size") }
-        var out = [Float](repeating: 0, count: width * height)
-        raw.withUnsafeBytes { buf in
+        guard raw.count >= size else { throw LumeraError.malformedInput(format: "PSD", detail: "channel size") }
+        let n = width * height
+        return raw.withUnsafeBytes { buf in
             let b = buf.bindMemory(to: UInt8.self)
-            for y in 0..<height {
-                for x in 0..<width {
-                    let i = y * width + x
-                    switch depth {
-                    case 1: out[i] = (b[y * rowBytes + x / 8] >> (7 - UInt8(x % 8))) & 1 == 0 ? 1 : 0
-                    case 8: out[i] = Float(b[y * rowBytes + x]) / 255
-                    case 16:
-                        let o = y * rowBytes + x * 2
-                        out[i] = Float(UInt16(b[o]) << 8 | UInt16(b[o + 1])) / 65535
-                    default:
-                        let o = y * rowBytes + x * 4
-                        let bits = UInt32(b[o]) << 24 | UInt32(b[o + 1]) << 16 | UInt32(b[o + 2]) << 8 | UInt32(b[o + 3])
-                        let f = Float(bitPattern: bits)
+            return [Float](unsafeUninitializedCapacity: n) { out, count in
+                switch depth {
+                case 1:
+                    for y in 0..<height { for x in 0..<width { out[y * width + x] = (b[y * rowBytes + x / 8] >> (7 - UInt8(x % 8))) & 1 == 0 ? 1 : 0 } }
+                case 8:
+                    for i in 0..<n { out[i] = Float(b[i]) / 255 }
+                case 16:
+                    for i in 0..<n { out[i] = Float(UInt16(b[i * 2]) << 8 | UInt16(b[i * 2 + 1])) / 65535 }
+                default:
+                    for i in 0..<n {
+                        let o = i * 4
+                        let f = Float(bitPattern: UInt32(b[o]) << 24 | UInt32(b[o + 1]) << 16 | UInt32(b[o + 2]) << 8 | UInt32(b[o + 3]))
                         out[i] = f.isFinite ? ColorMath.linearToSRGB(max(0, f)) : 0
                     }
                 }
+                count = n
             }
         }
-        return out
     }
 
     static func decodeMerged(_ r: inout Reader, width: Int, height: Int, channels: Int, depth: Int, compression: Int, mode: Int, psb: Bool) throws -> PixelBuffer {
@@ -303,58 +318,76 @@ public enum PSDCodec {
         if mode == 1 { byID[0] = planes[0]; if let a = planes[1] { byID[-1] = a } }
         else if mode == 4 { for i in 0..<4 { byID[i] = planes[i] }; if let a = planes[4] { byID[-1] = a } }
         else { for i in 0..<3 { byID[i] = planes[i] }; if let a = planes[3] { byID[-1] = a } }
-        return assemble(planes: byID, width: width, height: height, mode: mode, alphaID: -1, premultiplyMergedWhite: true)
+        return assemble(planes: byID, width: width, height: height, mode: mode, alphaID: -1, premultiplyMergedWhite: true, layout: depth <= 8 ? .rgba8 : .rgba16f)
     }
 
     /// Builds premultiplied RGBA from channel planes (0..2 color, -1 alpha).
-    static func assemble(planes: [Int: [Float]], width: Int, height: Int, mode: Int, alphaID: Int, premultiplyMergedWhite: Bool = false) -> PixelBuffer {
-        var buf = PixelBuffer(width: width, height: height, layout: .rgba16f)
+    static func assemble(planes: [Int: [Float]], width: Int, height: Int, mode: Int, alphaID: Int, premultiplyMergedWhite: Bool = false, layout: PixelLayout) -> PixelBuffer {
+        var buf = PixelBuffer(width: width, height: height, layout: layout)
         let n = width * height
+        // Missing channels read as 0 for RGB and gray, as "no ink" (1) for CMYK, and as opaque for alpha.
+        func plane(_ id: Int, _ fallback: Float) -> [Float] {
+            if let p = planes[id], p.count >= n { return p }
+            return [Float](repeating: fallback, count: n)
+        }
+        let color: Float = mode == 4 ? 1 : 0
+        let p0 = plane(0, color), p1 = mode == 1 ? p0 : plane(1, color), p2 = mode == 1 ? p0 : plane(2, color)
+        let p3 = mode == 4 ? plane(3, 1) : [], pa = planes[alphaID].flatMap { $0.count >= n ? $0 : nil } ?? []
         buf.withMutableBytes { p in
-            for i in 0..<n {
-                var r: Float, g: Float, b: Float
-                switch mode {
-                case 1: let v = planes[0]?[i] ?? 0; r = v; g = v; b = v
-                case 4:
-                    // Photoshop stores CMYK inverted (0 = full ink). Naive conversion to RGB.
-                    let c = 1 - (planes[0]?[i] ?? 1), m = 1 - (planes[1]?[i] ?? 1), y = 1 - (planes[2]?[i] ?? 1), k = 1 - (planes[3]?[i] ?? 1)
-                    r = (1 - c) * (1 - k); g = (1 - m) * (1 - k); b = (1 - y) * (1 - k)
-                default: r = planes[0]?[i] ?? 0; g = planes[1]?[i] ?? 0; b = planes[2]?[i] ?? 0
-                }
-                var a = planes[alphaID]?[i] ?? 1
-                if premultiplyMergedWhite && planes[alphaID] != nil && a > 0 {
-                    // Merged composites are matted against white; remove the matte.
-                    r = max(0, (r - (1 - a)) / a); g = max(0, (g - (1 - a)) / a); b = max(0, (b - (1 - a)) / a)
-                }
-                a = min(max(a, 0), 1)
-                PixelIO.write(p, index: i, layout: .rgba16f, SIMD4(r * a, g * a, b * a, a))
-            }
+            p0.withUnsafeBufferPointer { p0 in p1.withUnsafeBufferPointer { p1 in p2.withUnsafeBufferPointer { p2 in
+                p3.withUnsafeBufferPointer { p3 in pa.withUnsafeBufferPointer { pa in
+                    let hasAlpha = !pa.isEmpty, cmyk = mode == 4
+                    for i in 0..<n {
+                        var r = p0[i], g = p1[i], b = p2[i]
+                        // Photoshop stores CMYK inverted (0 = full ink). Naive conversion to RGB.
+                        if cmyk { let k = p3[i]; r *= k; g *= k; b *= k }
+                        var a = hasAlpha ? pa[i] : 1
+                        if premultiplyMergedWhite && hasAlpha && a > 0 {
+                            // Merged composites are matted against white; remove the matte.
+                            r = max(0, (r - (1 - a)) / a); g = max(0, (g - (1 - a)) / a); b = max(0, (b - (1 - a)) / a)
+                        }
+                        a = min(max(a, 0), 1)
+                        PixelIO.write(p, index: i, layout: layout, SIMD4(r * a, g * a, b * a, a))
+                    }
+                } }
+            } } }
         }
         return buf
     }
 
-    /// PackBits decoder with bounds checks.
-    static func unpackBits(_ d: Data, expected: Int) throws -> Data {
-        var out = Data(capacity: expected)
-        var i = d.startIndex
-        while i < d.endIndex && out.count < expected {
-            let n = Int(Int8(bitPattern: d[i])); i += 1
+    /// Decodes one PackBits row into `dst`, zero-filling a short row. False when the data is damaged.
+    static func unpackBits(_ src: UnsafeRawBufferPointer, into dst: UnsafeMutableRawBufferPointer) -> Bool {
+        var i = 0, o = 0
+        while i < src.count && o < dst.count {
+            let n = Int(Int8(bitPattern: src[i])); i += 1
             if n >= 0 {
-                let cnt = n + 1
-                guard i + cnt <= d.endIndex else { throw LumeraError.malformedInput(format: "PSD", detail: "RLE") }
-                out.append(d[i..<(i + cnt)]); i += cnt
+                guard n + 1 <= src.count - i else { return false }
+                let take = min(n + 1, dst.count - o)
+                UnsafeMutableRawBufferPointer(rebasing: dst[o..<(o + take)]).copyMemory(from: UnsafeRawBufferPointer(rebasing: src[i..<(i + take)]))
+                i += n + 1; o += take
             } else if n > -128 {
-                guard i < d.endIndex else { throw LumeraError.malformedInput(format: "PSD", detail: "RLE") }
-                out.append(contentsOf: repeatElement(d[i], count: 1 - n)); i += 1
+                guard i < src.count else { return false }
+                let take = min(1 - n, dst.count - o)
+                UnsafeMutableRawBufferPointer(rebasing: dst[o..<(o + take)]).initializeMemory(as: UInt8.self, repeating: src[i])
+                i += 1; o += take
             }
         }
-        if out.count < expected { out.append(Data(count: expected - out.count)) }
-        return out.prefix(expected)
+        if o < dst.count { UnsafeMutableRawBufferPointer(rebasing: dst[o...]).initializeMemory(as: UInt8.self, repeating: 0) }
+        return true
+    }
+
+    /// PackBits decoder with bounds checks.
+    static func unpackBits(_ d: Data, expected: Int) throws -> Data {
+        var out = Data(count: expected)
+        let ok = out.withUnsafeMutableBytes { dst in d.withUnsafeBytes { unpackBits($0, into: dst) } }
+        guard ok else { throw LumeraError.malformedInput(format: "PSD", detail: "RLE") }
+        return out
     }
 
     /// PackBits encoder (Apple/TIFF variant used by PSD).
-    static func packBits(_ row: UnsafeBufferPointer<UInt8>) -> Data {
-        var out = Data()
+    static func packBits(_ row: UnsafeBufferPointer<UInt8>) -> [UInt8] {
+        var out: [UInt8] = []
+        out.reserveCapacity(row.count / 8 + 16)
         var i = 0
         let n = row.count
         while i < n {
@@ -366,7 +399,7 @@ public enum PSDCodec {
                 var lit = 1
                 while i + lit < n && lit < 128 && !(i + lit + 1 < n && row[i + lit] == row[i + lit + 1]) { lit += 1 }
                 out.append(UInt8(lit - 1))
-                for k in 0..<lit { out.append(row[i + k]) }
+                out.append(contentsOf: UnsafeBufferPointer(rebasing: row[i..<(i + lit)]))
                 i += lit
             }
         }
@@ -449,7 +482,7 @@ public enum PSDCodec {
             res.appendBE(UInt32(payload.count)); res.append(payload); if payload.count % 2 == 1 { res.append(0) }
         }
         var resInfo = Data()
-        let fixed = UInt32(resolution * 65536)
+        let fixed = UInt32(min(max(resolution, 1), 30_000) * 65536)
         resInfo.appendBE(fixed); resInfo.appendBE(UInt16(1)); resInfo.appendBE(UInt16(1)); resInfo.appendBE(fixed); resInfo.appendBE(UInt16(1)); resInfo.appendBE(UInt16(1))
         resBlock(1005, resInfo)
         if let icc { resBlock(1039, icc) }
@@ -524,10 +557,10 @@ public enum PSDCodec {
         let w = composite.width, h = composite.height
         let bpc = depth16 ? 2 : 1
         var rowBuf = [UInt8](repeating: 0, count: w * bpc)
-        for comp in 0..<4 {
+        composite.withBytes { px in for comp in 0..<4 {
             for y in 0..<h {
                 for x in 0..<w {
-                    let p = composite.pixel(x: x, y: y)
+                    let p = PixelIO.read(px, index: y * w + x, layout: composite.layout)
                     var v: Float
                     if comp == 3 { v = p.w } else { v = p[comp] + (1 - p.w) } // over white
                     v = min(max(v, 0), 1)
@@ -535,9 +568,9 @@ public enum PSDCodec {
                     else { rowBuf[x] = UInt8(v * 255 + 0.5) }
                 }
                 let packed = rowBuf.withUnsafeBufferPointer { packBits($0) }
-                counts.appendBE(UInt16(packed.count)); body.append(packed)
+                counts.appendBE(UInt16(packed.count)); body.append(contentsOf: packed)
             }
-        }
+        } }
         d.append(counts); d.append(body)
         return d
     }
@@ -549,9 +582,9 @@ public enum PSDCodec {
         let bpc = depth16 ? 2 : 1
         var counts = Data(), body = Data()
         var row = [UInt8](repeating: 0, count: w * bpc)
-        for y in 0..<h {
+        px.withBytes { src in for y in 0..<h {
             for x in 0..<w {
-                let p = px.pixel(x: x, y: y)
+                let p = PixelIO.read(src, index: y * w + x, layout: px.layout)
                 var v: Float
                 if px.layout == .gray8 { v = p.x }
                 else if component == 3 { v = p.w }
@@ -561,8 +594,8 @@ public enum PSDCodec {
                 else { row[x] = UInt8(v * 255 + 0.5) }
             }
             let packed = row.withUnsafeBufferPointer { packBits($0) }
-            counts.appendBE(UInt16(packed.count)); body.append(packed)
-        }
+            counts.appendBE(UInt16(packed.count)); body.append(contentsOf: packed)
+        } }
         d.append(counts); d.append(body)
         return d
     }

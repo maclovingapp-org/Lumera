@@ -188,7 +188,7 @@ struct CodecTests {
     @Test func packBitsRoundTrip() throws {
         let row: [UInt8] = [1, 1, 1, 1, 2, 3, 4, 4, 4, 5] + Array(repeating: 9, count: 200) + (0..<50).map { UInt8($0) }
         let packed = row.withUnsafeBufferPointer { PSDCodec.packBits($0) }
-        let unpacked = try PSDCodec.unpackBits(packed, expected: row.count)
+        let unpacked = try PSDCodec.unpackBits(Data(packed), expected: row.count)
         #expect(Array(unpacked) == row)
     }
 

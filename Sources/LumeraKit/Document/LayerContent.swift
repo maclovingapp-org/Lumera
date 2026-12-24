@@ -535,5 +535,8 @@ public struct WarpMesh: Codable, Hashable, Sendable {
         points = pts
     }
 
+    /// False when a damaged file declares a grid its points don't fill.
+    var isValid: Bool { columns >= 2 && rows >= 2 && columns <= 1000 && rows <= 1000 && points.count == columns * rows }
+
     public var isIdentity: Bool { self == WarpMesh(rect: sourceRect, columns: columns, rows: rows) }
 }

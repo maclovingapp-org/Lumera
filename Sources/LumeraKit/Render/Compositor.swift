@@ -322,12 +322,18 @@ public final class Compositor: Sendable {
                 guard let doc = AssetImageCache.shared.pdf(for: rec, store: env.snap.assetStore), let page = doc.page(at: pc.pageIndex + 1) else {
                     return placeholder(size: pc.naturalSize, localToRender: localToRender)
                 }
-                let box = page.getBoxRect(.cropBox)
+                var box = page.getBoxRect(.cropBox)
+                // Turned pages (/Rotate, common in scans) are drawn upright, as `pages(_:)` measures them.
+                let turned = page.rotationAngle % 180 != 0
+                if turned { box = CGRect(x: 0, y: 0, width: box.height, height: box.width) }
+                let upright = page.rotationAngle % 360 == 0 ? nil : page.getDrawingTransform(.cropBox, rect: CGRect(origin: .zero, size: box.size), rotate: 0, preserveAspectRatio: false)
+                if upright != nil { box.origin = .zero }
                 let img = rasterized(key: "pdf", layer: layer, localBounds: CGRect(origin: .zero, size: pc.naturalSize), localToRender: localToRender, env: env) { ctx in
                     ctx.saveGState()
                     ctx.scaleBy(x: pc.naturalSize.width / max(box.width, 1), y: pc.naturalSize.height / max(box.height, 1))
                     ctx.translateBy(x: -box.minX, y: box.maxY)
                     ctx.scaleBy(x: 1, y: -1)
+                    if let upright { ctx.concatenate(upright) }
                     ctx.drawPDFPage(page)
                     ctx.restoreGState()
                 }
@@ -353,13 +359,13 @@ public final class Compositor: Sendable {
             if let c = cache.image(key) { return c }
             let img = proxy.ciImage(colorSpace: env.colorSpace).yDown(height: CGFloat(proxy.height))
                 .transformed(by: CGAffineTransform(scaleX: f, y: f)).cropped(to: CGRect(x: 0, y: 0, width: r.width, height: r.height))
-            cache.store(key, img, cost: 64)
+            cache.store(key, img, cost: 64, slot: "rp:\(rasterID):\(level)")
             return img
         }
         let key = "r:\(rasterID):\(r.revision):\(r.tiles.count)"
         if let c = cache.image(key) { return c }
         let img = r.ciImage(colorSpace: env.colorSpace).yDown(height: CGFloat(r.height))
-        cache.store(key, img, cost: 64)
+        cache.store(key, img, cost: 64, slot: "r:\(rasterID)")
         return img
     }
 

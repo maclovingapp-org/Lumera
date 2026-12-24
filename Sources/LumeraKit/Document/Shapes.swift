@@ -56,7 +56,7 @@ public enum ShapeKind: Codable, Hashable, Sendable {
             return VectorPath(subpaths: [SubPath(nodes: pts.map { PathNode($0) }, isClosed: true)])
         case .speechBubble(let radius, let tail):
             let body = CGRect(x: r.minX, y: r.minY, width: r.width, height: r.height * 0.78)
-            let rr = min(CGFloat(radius), min(body.width, body.height) / 2)
+            let rr = max(0, min(CGFloat(radius), min(body.width, body.height) / 2))
             let p = CGMutablePath()
             p.addPath(CGPath(roundedRect: body, cornerWidth: rr, cornerHeight: rr, transform: nil))
             let tx = body.minX + body.width * CGFloat(min(max(tail, 0.1), 0.9))

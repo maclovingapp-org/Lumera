@@ -146,14 +146,7 @@ struct ExportSheet: View {
         guard panel.runModal() == .OK, let dir = panel.url else { return }
         // Overwrite confirmation.
         let base = state.document?.displayName.replacingOccurrences(of: ".lumera", with: "") ?? "Untitled"
-        let candidate = dir.appendingPathComponent("\(base).\(o.format.fileExtension)")
-        if o.scope == .document && o.scales == [1] && FileManager.default.fileExists(atPath: candidate.path) {
-            let a = NSAlert()
-            a.messageText = String(localized: "“\(candidate.lastPathComponent)” already exists.")
-            a.informativeText = String(localized: "Do you want to replace it?")
-            a.addButton(withTitle: String(localized: "Replace")); a.addButton(withTitle: String(localized: "Cancel"))
-            guard a.runModal() == .alertFirstButtonReturn else { return }
-        }
+        guard EditorCommands.confirmReplacing(state, options: o, in: dir, baseName: base) else { return }
         dismiss()
         EditorCommands.export(state, options: o, to: dir, baseName: base)
     }

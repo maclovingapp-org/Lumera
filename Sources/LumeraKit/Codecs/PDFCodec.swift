@@ -20,7 +20,9 @@ public enum PDFCodec {
             guard let page = doc.page(at: i) else { return nil }
             var box = page.getBoxRect(.cropBox)
             if page.rotationAngle % 180 != 0 { box = CGRect(x: 0, y: 0, width: box.height, height: box.width) }
-            return PageInfo(index: i - 1, size: CGSize(width: ceil(box.width), height: ceil(box.height)))
+            // Page boxes can hold any number; keep sizes a canvas can use.
+            func side(_ v: CGFloat) -> CGFloat { v.isFinite ? min(max(ceil(v), 1), 200_000) : 1 }
+            return PageInfo(index: i - 1, size: CGSize(width: side(box.width), height: side(box.height)))
         }
     }
 

@@ -1,7 +1,9 @@
 import Foundation
+import Compression
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
+import zlib
 
 /// The `.lumera` package format.
 ///
@@ -114,10 +116,13 @@ public enum DocumentPackage {
             }
 
             var assetRecords: [AssetRecord] = []
-            for (_, rec) in snap.assets.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
+            for (_, original) in snap.assets.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
                 try Task.checkCancellation()
+                var rec = original
                 if case .embedded(let filename) = rec.storage {
-                    let dest = assetDir.appendingPathComponent(safeFilename(rec.id, filename))
+                    let stored = shortFilename(filename)
+                    if stored != filename { rec.storage = .embedded(filename: stored) }
+                    let dest = assetDir.appendingPathComponent(safeFilename(rec.id, stored))
                     switch snap.assetStore.payload(for: rec.id) {
                     case .data(let d): try d.write(to: dest)
                     case .file(let src):
@@ -193,6 +198,17 @@ public enum DocumentPackage {
         return "\(id.uuidString)-\(cleaned.prefix(120))"
     }
 
+    /// A name that fits a file system entry (255 UTF-8 bytes) after the asset ID is put in front
+    /// of it, and that keeps its extension: RAW and video files are recognized by it.
+    static func shortFilename(_ name: String) -> String {
+        guard name.count > 120 || name.utf8.count > 200 else { return name }
+        let ns = name as NSString
+        let ext = ns.pathExtension.utf8.count <= 16 ? ns.pathExtension : ""
+        var base = String((ext.isEmpty ? name : ns.deletingPathExtension).prefix(100))
+        while base.utf8.count > 180 { base.removeLast() }
+        return ext.isEmpty ? base : "\(base).\(ext)"
+    }
+
     static func writePNG(_ image: CGImage, to url: URL) throws {
         guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else { throw LumeraError.encodeFailed(format: "PNG", detail: "") }
         CGImageDestinationAddImage(dest, image, nil)
@@ -249,12 +265,14 @@ public enum DocumentPackage {
                 try Task.checkCancellation()
                 let file = url.appendingPathComponent("Rasters").appendingPathComponent(rec.file)
                 do {
+                    // A record names a file inside this package, never a path.
+                    guard !rec.file.contains("/"), rec.file != "..", rec.file != "." else { throw LumeraError.corruptDocument(detail: "raster path") }
                     let (r, damaged) = try RasterFile.read(from: file, expectedWidth: rec.width, expectedHeight: rec.height, layout: rec.layout, defaultValue: rec.defaultValue)
                     rasters[rec.id] = r
                     if damaged > 0 { warnings.append(String(localized: "\(damaged) damaged tiles were replaced with transparency.")) }
                 } catch {
                     warnings.append(String(localized: "Pixel data for one layer was missing or unreadable and was replaced with an empty layer."))
-                    rasters[rec.id] = RasterImage(width: rec.width, height: rec.height, layout: rec.layout, defaultValue: rec.defaultValue)
+                    rasters[rec.id] = RasterImage(width: min(rec.width, 100_000), height: min(rec.height, 100_000), layout: rec.layout, defaultValue: rec.defaultValue)
                 }
                 progress?.completedUnitCount += 1
             }
@@ -266,7 +284,7 @@ public enum DocumentPackage {
                 assets[rec.id] = rec
                 if case .embedded(let filename) = rec.storage {
                     let f = url.appendingPathComponent("Assets").appendingPathComponent(safeFilename(rec.id, filename))
-                    if FileManager.default.fileExists(atPath: f.path) {
+                    if (try? f.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
                         // Copy to a private temp location so autosave-in-place can't pull the file out from under us.
                         store.set(.file(Self.stageAsset(f, id: rec.id)), for: rec.id)
                     } else {
@@ -289,16 +307,21 @@ public enum DocumentPackage {
                 }
                 if let m = l.mask?.bitmap, rasters[m] == nil { l.mask?.bitmap = nil; repaired += 1 }
                 if l.children.count != before { repaired += 1 }
+                if let q = l.liquify, !q.isValid { l.liquify = nil; repaired += 1 }
+                if let w = l.warp, !w.isValid { l.warp = nil; repaired += 1 }
                 layers[id] = l
             }
             var roots = manifest.rootLayers.filter { layers[$0] != nil }
             // Detect cycles and multiply-parented layers; keep the first parent.
             var seen = Set<LayerID>()
-            func claim(_ ids: [LayerID]) -> [LayerID] {
+            // Rendering and the layers panel walk the tree recursively, so nesting is limited;
+            // anything deeper is recovered at the top like other unreachable layers.
+            func claim(_ ids: [LayerID], depth: Int = 0) -> [LayerID] {
+                guard depth < maxNesting else { return [] }
                 var out: [LayerID] = []
                 for id in ids where !seen.contains(id) {
                     seen.insert(id); out.append(id)
-                    if var l = layers[id] { l.children = claim(l.children); layers[id] = l }
+                    if var l = layers[id] { l.children = claim(l.children, depth: depth + 1); layers[id] = l }
                 }
                 return out
             }
@@ -321,11 +344,11 @@ public enum DocumentPackage {
         }
     }
 
+    /// Deepest group nesting a document may have.
+    static let maxNesting = 128
+
     static func stageAsset(_ url: URL, id: AssetID) -> URL {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("LumeraAssets", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let dest = dir.appendingPathComponent("\(id.uuidString)-\(url.lastPathComponent)")
-        if FileManager.default.fileExists(atPath: dest.path) { return dest }
+        guard let dest = try? AssetStaging.newFile(named: url.lastPathComponent) else { return url }
         do { try FileManager.default.copyItem(at: url, to: dest); return dest } catch { return url }
     }
 
@@ -334,7 +357,11 @@ public enum DocumentPackage {
         let names = preferPreview ? ["Preview.png", "Thumbnail.png"] : ["Thumbnail.png", "Preview.png"]
         for n in names {
             let u = url.appendingPathComponent("QuickLook").appendingPathComponent(n)
-            if let src = CGImageSourceCreateWithURL(u as CFURL, nil), let img = CGImageSourceCreateImageAtIndex(src, 0, nil) { return img }
+            // Lumera stores at most 2048 px; the limit keeps a crafted image from filling memory in Quick Look.
+            if let src = CGImageSourceCreateWithURL(u as CFURL, nil),
+               let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+               let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int, w <= 8192, h <= 8192,
+               let img = CGImageSourceCreateImageAtIndex(src, 0, nil) { return img }
         }
         return nil
     }
@@ -388,13 +415,14 @@ enum RasterFile {
 
     static func write(_ r: RasterImage, to url: URL) throws {
         let keys = r.tiles.keys.sorted()
-        // Compress tiles in parallel.
-        let blobs = UnsafeSendableArray<Data>(count: keys.count)
+        // Compress and checksum tiles in parallel.
+        let blobs = UnsafeSendableArray<(data: Data, crc: UInt32)>(count: keys.count)
         let tiles = keys.map { r.tiles[$0] }
         DispatchQueue.concurrentPerform(iterations: keys.count) { i in
             guard let t = tiles[i] else { return }
             let raw = t.data as NSData
-            blobs.set(i, (try? raw.compressed(using: .lzfse)) as Data? ?? t.data)
+            let blob = (try? raw.compressed(using: .lzfse)) as Data? ?? raw as Data
+            blobs.set(i, (blob, crc32(blob)))
         }
         var header = Data()
         header.append(contentsOf: magic)
@@ -404,14 +432,13 @@ enum RasterFile {
         let indexSize = keys.count * 24
         var offset = UInt64(header.count + indexSize)
         var index = Data(); index.reserveCapacity(indexSize)
-        var body = Data()
-        for (i, k) in keys.enumerated() {
-            let blob = blobs.get(i) ?? Data()
-            index.appendLE(k.x); index.appendLE(k.y); index.appendLE(offset); index.appendLE(UInt32(blob.count)); index.appendLE(crc32(blob))
-            body.append(blob)
-            offset += UInt64(blob.count)
+        let written = (0..<keys.count).map { blobs.get($0) ?? (Data(), 0) }
+        for (k, blob) in zip(keys, written) {
+            index.appendLE(k.x); index.appendLE(k.y); index.appendLE(offset); index.appendLE(UInt32(blob.data.count)); index.appendLE(blob.crc)
+            offset += UInt64(blob.data.count)
         }
-        var all = header; all.append(index); all.append(body)
+        var all = header; all.reserveCapacity(Int(offset)); all.append(index)
+        for blob in written { all.append(blob.data) }
         try all.write(to: url)
     }
 
@@ -443,26 +470,68 @@ enum RasterFile {
         var parsed: [Entry] = []
         for _ in 0..<count {
             let tx = data.readLE(Int32.self, at: &p), ty = data.readLE(Int32.self, at: &p)
-            let off = Int(data.readLE(UInt64.self, at: &p)), len = Int(data.readLE(UInt32.self, at: &p)), crc = data.readLE(UInt32.self, at: &p)
+            // An offset that doesn't fit is outside the file; -1 drops the tile below.
+            let off = Int(exactly: data.readLE(UInt64.self, at: &p)) ?? -1, len = Int(data.readLE(UInt32.self, at: &p)), crc = data.readLE(UInt32.self, at: &p)
             parsed.append(Entry(key: TileKey(Int(tx), Int(ty)), offset: off, length: len, crc: crc))
         }
         let entries = parsed
         let results = UnsafeSendableArray<TileBuffer>(count: entries.count)
         DispatchQueue.concurrentPerform(iterations: entries.count) { i in
             let e = entries[i]
-            guard e.offset >= 0, e.length > 0, e.offset + e.length <= data.count,
+            guard e.offset >= 0, e.length > 0, e.length <= data.count, e.offset <= data.count - e.length,
                   e.key.x >= 0, e.key.y >= 0, Int(e.key.x) * ts < w, Int(e.key.y) * ts < h else { return }
             let blob = data.subdata(in: (data.startIndex + e.offset)..<(data.startIndex + e.offset + e.length))
             guard crc32(blob) == e.crc else { return }
             let rawData: Data
             if blob.count == layout.tileByteCount { rawData = blob }
-            else if let d = try? (blob as NSData).decompressed(using: .lzfse) as Data { rawData = d } else { return }
+            else if let d = inflateTile(blob, size: layout.tileByteCount) { rawData = d } else { return }
             if let t = TileBuffer(layout: layout, data: rawData) { results.set(i, t) }
         }
         for (i, e) in entries.enumerated() {
             if let t = results.get(i) { t.freeze(); r.setTile(e.key, t) } else { damaged += 1 }
         }
         return (r, damaged)
+    }
+
+    /// Decompresses one tile into exactly `size` bytes; longer or shorter output is damage.
+    static func inflateTile(_ blob: Data, size: Int) -> Data? {
+        var out = Data(count: size + 1)
+        let n = out.withUnsafeMutableBytes { dst in
+            blob.withUnsafeBytes { src -> Int in
+                guard let d = dst.bindMemory(to: UInt8.self).baseAddress, let s = src.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_decode_buffer(d, size + 1, s, src.count, nil, COMPRESSION_LZFSE)
+            }
+        }
+        return n == size ? out.prefix(size) : nil
+    }
+}
+
+/// Private copies of embedded assets for open documents. They live in a folder of this run of
+/// Lumera, so a damaged leftover is never reused and later launches can delete them.
+public enum AssetStaging {
+    static var root: URL { FileManager.default.temporaryDirectory.appendingPathComponent("LumeraAssets", isDirectory: true) }
+    static let session = root.appendingPathComponent("\(getpid())-\(UUID().uuidString)", isDirectory: true)
+
+    /// A new, unused location that keeps the file's extension.
+    static func newFile(named name: String) throws -> URL {
+        let dir = session.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent(DocumentPackage.shortFilename(name.replacingOccurrences(of: "/", with: "_")))
+    }
+
+    /// Deletes copies left by runs that have ended. Documents keep their own copy of every asset.
+    public static func removeLeftovers() {
+        removeLeftovers(in: root)
+    }
+
+    static func removeLeftovers(in root: URL) {
+        let fm = FileManager.default
+        for u in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] where u.lastPathComponent != session.lastPathComponent {
+            // Session folders start with a process ID; one that is still running keeps its files.
+            let parts = u.lastPathComponent.split(separator: "-", maxSplits: 1)
+            if parts.count == 2, UUID(uuidString: String(parts[1])) != nil, let pid = pid_t(parts[0]), kill(pid, 0) == 0 || errno == EPERM { continue }
+            try? fm.removeItem(at: u)
+        }
     }
 }
 
@@ -506,17 +575,6 @@ extension Data {
 }
 
 /// CRC-32 (IEEE) for tile integrity checks.
-private let crcTable: [UInt32] = (0..<256).map { i -> UInt32 in
-    var c = UInt32(i)
-    for _ in 0..<8 { c = (c & 1) != 0 ? 0xEDB8_8320 ^ (c >> 1) : c >> 1 }
-    return c
-}
-
 func crc32(_ data: Data) -> UInt32 {
-    let table = crcTable
-    var crc: UInt32 = 0xFFFF_FFFF
-    data.withUnsafeBytes { buf in
-        for b in buf { crc = table[Int((crc ^ UInt32(b)) & 0xFF)] ^ (crc >> 8) }
-    }
-    return crc ^ 0xFFFF_FFFF
+    data.withUnsafeBytes { buf in UInt32(truncatingIfNeeded: zlib.crc32(0, buf.bindMemory(to: UInt8.self).baseAddress, uInt(buf.count))) }
 }

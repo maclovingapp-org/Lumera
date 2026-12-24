@@ -71,7 +71,7 @@ enum AppActions {
     static func exportWithPanel(_ state: EditorState, options: ExportOptions) {
         let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.canCreateDirectories = true
         p.prompt = String(localized: "Export Here")
-        guard p.runModal() == .OK, let dir = p.url else { return }
+        guard p.runModal() == .OK, let dir = p.url, EditorCommands.confirmReplacing(state, options: options, in: dir) else { return }
         EditorCommands.export(state, options: options, to: dir)
     }
 

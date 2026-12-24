@@ -9,8 +9,8 @@ import Synchronization
 public final class RenderCache: Sendable {
     public static let shared = RenderCache()
 
-    private struct Entry { var image: CIImage; var cost: Int; var tick: UInt64 }
-    private struct State { var entries: [String: Entry] = [:]; var total = 0; var tick: UInt64 = 0; var hits = 0; var misses = 0 }
+    private struct Entry { var image: CIImage; var cost: Int; var tick: UInt64; var slot: String? }
+    private struct State { var entries: [String: Entry] = [:]; var slots: [String: String] = [:]; var total = 0; var tick: UInt64 = 0; var hits = 0; var misses = 0 }
     private let state = Mutex(State())
 
     private init() {
@@ -26,12 +26,18 @@ public final class RenderCache: Sendable {
         }
     }
 
-    public func store(_ key: String, _ image: CIImage, cost: Int) {
+    /// `slot` marks entries that replace each other: storing a new one drops the previous one.
+    /// Raster images use it, because every entry keeps that version's pixels in memory.
+    public func store(_ key: String, _ image: CIImage, cost: Int, slot: String? = nil) {
         let budget = QualityGovernor.shared.cacheBudgetBytes
         state.withLock { s in
             s.tick &+= 1
             if let old = s.entries[key] { s.total -= old.cost }
-            s.entries[key] = Entry(image: image, cost: cost, tick: s.tick)
+            if let slot {
+                if let old = s.slots[slot], old != key, let e = s.entries.removeValue(forKey: old) { s.total -= e.cost }
+                s.slots[slot] = key
+            }
+            s.entries[key] = Entry(image: image, cost: cost, tick: s.tick, slot: slot)
             s.total += cost
         }
         trim(to: budget)
@@ -43,8 +49,31 @@ public final class RenderCache: Sendable {
             let sorted = s.entries.sorted { $0.value.tick < $1.value.tick }
             for (k, e) in sorted where s.total > budget {
                 s.entries[k] = nil
+                if let slot = e.slot, s.slots[slot] == k { s.slots[slot] = nil }
                 s.total -= e.cost
             }
+        }
+    }
+
+    /// Drops the entries whose key contains one of `ids` (layers and rasters of a closed document).
+    func remove(matching ids: Set<UUID>) {
+        state.withLock { s in
+            for (k, e) in s.entries where k.split(separator: ":").contains(where: { UUID(uuidString: String($0)).map(ids.contains) ?? false }) {
+                s.entries[k] = nil
+                s.total -= e.cost
+                if let slot = e.slot, s.slots[slot] == k { s.slots[slot] = nil }
+            }
+        }
+    }
+
+    /// Releases everything the shared caches hold for a document that was closed.
+    public static func release(_ snap: DocumentSnapshot) {
+        shared.remove(matching: Set(snap.rasters.keys).union(snap.layers.keys))
+        for id in snap.rasters.keys { ProxyPyramid.shared.remove(id) }
+        for id in snap.assets.keys {
+            AssetImageCache.shared.invalidate(id)
+            VideoFrameCache.shared.remove(id)
+            RawCodec.invalidate(id)
         }
     }
 

@@ -247,13 +247,28 @@ enum EditorCommands {
         panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
         panel.prompt = String(localized: "Export Here")
         panel.message = String(localized: "Choose a folder for “\(preset.name)”.")
-        guard panel.runModal() == .OK, let dir = panel.url else { return }
+        guard panel.runModal() == .OK, let dir = panel.url, confirmReplacing(state, options: preset.options, in: dir) else { return }
         export(state, options: preset.options, to: dir)
+    }
+
+    /// Name exported files are based on.
+    static func exportName(_ state: EditorState) -> String { state.document?.displayName.replacingOccurrences(of: ".lumera", with: "") ?? "Untitled" }
+
+    /// Asks before an export replaces files that are already in `dir`. True when it may go ahead.
+    static func confirmReplacing(_ state: EditorState, options: ExportOptions, in dir: URL, baseName: String? = nil) -> Bool {
+        let names = Exporter.plannedFileNames(state.model.snapshot(), options: options, baseName: baseName ?? exportName(state), selectedLayers: state.model.orderedSelection)
+            .filter { FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) }
+        guard let first = names.first else { return true }
+        let a = NSAlert()
+        a.messageText = names.count == 1 ? String(localized: "“\(first)” already exists.") : String(localized: "\(names.count) of the exported files already exist.")
+        a.informativeText = names.count == 1 ? String(localized: "Do you want to replace it?") : String(localized: "Do you want to replace them?") + "\n" + names.prefix(8).joined(separator: "\n")
+        a.addButton(withTitle: String(localized: "Replace")); a.addButton(withTitle: String(localized: "Cancel"))
+        return a.runModal() == .alertFirstButtonReturn
     }
 
     static func export(_ state: EditorState, options: ExportOptions, to dir: URL, baseName: String? = nil) {
         let snap = state.model.snapshot(freeze: true)
-        let name = baseName ?? state.document?.displayName.replacingOccurrences(of: ".lumera", with: "") ?? "Untitled"
+        let name = baseName ?? exportName(state)
         let selected = state.model.orderedSelection
         state.run(String(localized: "Export"), detail: String(localized: "Rendering and encoding on this Mac.")) { task in
             let accessing = dir.startAccessingSecurityScopedResource()
@@ -302,7 +317,7 @@ enum LayerClipboard {
         m.perform(String(localized: "Paste Layers")) {
             for (rid, e) in p.rasters {
                 let raw = (try? (e.png as NSData).decompressed(using: .lzfse) as Data) ?? e.png
-                guard raw.count == e.width * e.height * e.layout.bytesPerPixel, let newID = idMap[rid] else { continue }
+                guard e.width > 0, e.height > 0, e.width <= 100_000, e.height <= 100_000, raw.count == e.width * e.height * e.layout.bytesPerPixel, let newID = idMap[rid] else { continue }
                 var r = RasterImage(buffer: PixelBuffer(width: e.width, height: e.height, layout: e.layout, bytes: [UInt8](raw)), defaultValue: e.defaultValue)
                 r.defaultValue = e.defaultValue; r.compact()
                 m.addRaster(r, id: newID)

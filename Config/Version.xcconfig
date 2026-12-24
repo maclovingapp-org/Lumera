@@ -1,6 +1,6 @@
 // Lumera — single source of truth for versioning.
 // Managed by script/release_local.sh. Do not edit build numbers by hand.
-MARKETING_VERSION = 1.0.1
+MARKETING_VERSION = 1.0.2
 CURRENT_PROJECT_VERSION = 3
 LUMERA_DOCUMENT_SCHEMA_VERSION = 3
 MACOSX_DEPLOYMENT_TARGET = 26.0

@@ -38,14 +38,18 @@ public enum VideoCodec {
 
     /// Decodes one frame at an exact time (used by export and the poster frame).
     public static func frame(url: URL, time: Double, maxSize: CGSize? = nil) async throws -> CGImage {
-        let asset = AVURLAsset(url: url)
-        let gen = AVAssetImageGenerator(asset: asset)
+        let gen = exactGenerator(url: url)
+        if let maxSize { gen.maximumSize = maxSize }
+        let (img, _) = try await gen.image(at: CMTime(seconds: max(0, time), preferredTimescale: 90_000))
+        return img
+    }
+
+    static func exactGenerator(url: URL) -> AVAssetImageGenerator {
+        let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
         gen.appliesPreferredTrackTransform = true
         gen.requestedTimeToleranceBefore = .zero
         gen.requestedTimeToleranceAfter = .zero
-        if let maxSize { gen.maximumSize = maxSize }
-        let (img, _) = try await gen.image(at: CMTime(seconds: max(0, time), preferredTimescale: 600))
-        return img
+        return gen
     }
 
     // MARK: Export
@@ -67,9 +71,24 @@ public enum VideoCodec {
         public init(duration: Double) { self.duration = duration }
     }
 
+    /// The part of a sound track that goes into an exported movie.
+    public struct AudioSource: Sendable {
+        public var url: URL
+        /// Where to start in the source (seconds).
+        public var start: Double
+        /// Where that point falls on the document's timeline (seconds).
+        public var timelineStart: Double
+        /// How much of the source to use; nil uses everything up to the end of the movie.
+        public var duration: Double?
+        public var volume: Double
+        public init(url: URL, start: Double, timelineStart: Double = 0, duration: Double? = nil, volume: Double = 1) {
+            self.url = url; self.start = start; self.timelineStart = timelineStart; self.duration = duration; self.volume = volume
+        }
+    }
+
     /// Writes frames produced by `renderFrame` (CGImage at time t) to a movie file, with
-    /// optional audio taken from `audioSource` (trimmed to `audioRange`).
-    public static func export(to url: URL, size: CGSize, settings: ExportSettings, audioSource: (url: URL, start: Double)?,
+    /// optional audio taken from `audioSource` (trimmed and placed on the timeline).
+    public static func export(to url: URL, size: CGSize, settings: ExportSettings, audioSource: AudioSource?,
                               progress: @Sendable (Double) -> Void, renderFrame: @Sendable (Double) async throws -> CGImage) async throws {
         let w = Int(size.width) / 2 * 2, h = Int(size.height) / 2 * 2
         guard w >= 2, h >= 2 else { throw LumeraError.invalidDimensions(width: w, height: h) }
@@ -89,67 +108,131 @@ public enum VideoCodec {
 
         var audioInput: AVAssetWriterInput?
         var reader: AVAssetReader?
-        var readerOutput: AVAssetReaderTrackOutput?
+        var readerOutput: AVAssetReaderOutput?
+        var audioShift = CMTime.zero
         if settings.includeAudio, let src = audioSource {
             let asset = AVURLAsset(url: src.url)
             if let track = try await asset.loadTracks(withMediaType: .audio).first, let r = try? AVAssetReader(asset: asset) {
-                r.timeRange = CMTimeRange(start: CMTime(seconds: src.start, preferredTimescale: 600), duration: CMTime(seconds: settings.duration, preferredTimescale: 600))
-                let out = AVAssetReaderTrackOutput(track: track, outputSettings: [AVFormatIDKey: kAudioFormatLinearPCM])
-                if r.canAdd(out) { r.add(out); reader = r; readerOutput = out }
+                // A clip that starts before the timeline does loses that part.
+                let skip = max(0, -src.timelineStart), begin = max(0, src.timelineStart)
+                let length = min(settings.duration - begin, (src.duration ?? .greatestFiniteMagnitude) - skip)
+                let from = CMTime(seconds: src.start + skip, preferredTimescale: 44100)
+                audioShift = CMTime(seconds: begin, preferredTimescale: 44100) - from
+                let out = AVAssetReaderAudioMixOutput(audioTracks: [track], audioSettings: [AVFormatIDKey: kAudioFormatLinearPCM])
+                if src.volume != 1 {
+                    let params = AVMutableAudioMixInputParameters(track: track), mix = AVMutableAudioMix()
+                    params.setVolume(Float(min(max(src.volume, 0), 1)), at: .zero)
+                    mix.inputParameters = [params]; out.audioMix = mix
+                }
+                if length > 0, r.canAdd(out) {
+                    r.timeRange = CMTimeRange(start: from, duration: CMTime(seconds: length, preferredTimescale: 44100))
+                    r.add(out); reader = r; readerOutput = out
+                }
                 let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVNumberOfChannelsKey: 2, AVSampleRateKey: 44100, AVEncoderBitRateKey: 192_000])
                 ai.expectsMediaDataInRealTime = false
-                if writer.canAdd(ai) { writer.add(ai); audioInput = ai }
+                if readerOutput != nil, writer.canAdd(ai) { writer.add(ai); audioInput = ai }
             }
         }
         guard writer.startWriting() else { throw LumeraError.encodeFailed(format: "Movie", detail: writer.error?.localizedDescription ?? "") }
         writer.startSession(atSourceTime: .zero)
         reader?.startReading()
-
-        let frames = max(1, Int((settings.duration * settings.frameRate).rounded()))
-        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        for i in 0..<frames {
-            try Task.checkCancellation()
-            let t = Double(i) / settings.frameRate
-            let img = try await renderFrame(t)
-            while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(2)) }
-            guard let pool = adaptor.pixelBufferPool else { throw LumeraError.encodeFailed(format: "Movie", detail: String(localized: "No pixel buffer pool.")) }
-            var pbOut: CVPixelBuffer?
-            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pbOut)
-            guard let pb = pbOut else { throw LumeraError.encodeFailed(format: "Movie", detail: "pixel buffer") }
-            CVPixelBufferLockBaseAddress(pb, [])
-            if let base = CVPixelBufferGetBaseAddress(pb),
-               let ctx = CGContext(data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(pb), space: space,
-                                   bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) {
-                ctx.setFillColor(CGColor(gray: 0, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-                ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
-            }
-            CVPixelBufferUnlockBaseAddress(pb, [])
-            adaptor.append(pb, withPresentationTime: CMTime(value: CMTimeValue(i), timescale: CMTimeScale(settings.frameRate.rounded())))
-            progress(Double(i + 1) / Double(frames) * (audioInput == nil ? 1 : 0.9))
+        do {
+            try await writeSamples()
+            await writer.finishWriting()
+            if writer.status != .completed { throw failure() }
+        } catch {
+            reader?.cancelReading()
+            if writer.status == .writing { writer.cancelWriting() }
+            throw error
         }
-        input.markAsFinished()
-        if let ai = audioInput, let out = readerOutput {
-            while let sample = out.copyNextSampleBuffer() {
-                while !ai.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(2)) }
-                // Re-time audio relative to the trimmed start.
-                if let retimed = retime(sample, offset: reader?.timeRange.start ?? .zero) { ai.append(retimed) }
-            }
-            ai.markAsFinished()
-        }
-        await writer.finishWriting()
-        if writer.status != .completed { throw LumeraError.encodeFailed(format: "Movie", detail: writer.error?.localizedDescription ?? "") }
         progress(1)
+
+        func failure() -> any Error { writer.error ?? LumeraError.encodeFailed(format: "Movie", detail: "") }
+
+        func writeSamples() async throws {
+            var nextAudio: CMSampleBuffer?
+            /// Hands over sound for as long as the writer takes it. The writer interleaves the tracks
+            /// and stops taking pictures when the sound lags behind, so both must advance together.
+            func feedAudio() {
+                guard let ai = audioInput, let out = readerOutput else { return }
+                while ai.isReadyForMoreMediaData {
+                    guard let s = nextAudio ?? out.copyNextSampleBuffer().flatMap({ retime($0, by: audioShift) }) else {
+                        ai.markAsFinished(); audioInput = nil
+                        return
+                    }
+                    nextAudio = nil
+                    if !ai.append(s) { return }
+                }
+            }
+            func waitUntilReady(_ i: AVAssetWriterInput) async throws {
+                while !i.isReadyForMoreMediaData {
+                    // A writer that failed (a full disk, for example) never becomes ready again.
+                    guard writer.status == .writing else { throw failure() }
+                    feedAudio()
+                    try await Task.sleep(for: .milliseconds(2))
+                }
+            }
+            let frames = max(1, Int((settings.duration * settings.frameRate).rounded()))
+            // Exact for rates such as 23.976 and 29.97, which a whole-number timescale would drift from.
+            let timescale = CMTimeScale((settings.frameRate * 1000).rounded())
+            let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            for i in 0..<frames {
+                try Task.checkCancellation()
+                let img = try await renderFrame(Double(i) / settings.frameRate)
+                try await waitUntilReady(input)
+                guard let pool = adaptor.pixelBufferPool else { throw LumeraError.encodeFailed(format: "Movie", detail: String(localized: "No pixel buffer pool.")) }
+                var pbOut: CVPixelBuffer?
+                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pbOut)
+                guard let pb = pbOut else { throw LumeraError.encodeFailed(format: "Movie", detail: "pixel buffer") }
+                CVPixelBufferLockBaseAddress(pb, [])
+                if let base = CVPixelBufferGetBaseAddress(pb),
+                   let ctx = CGContext(data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(pb), space: space,
+                                       bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) {
+                    ctx.setFillColor(CGColor(gray: 0, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+                    ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+                }
+                CVPixelBufferUnlockBaseAddress(pb, [])
+                guard adaptor.append(pb, withPresentationTime: CMTime(value: CMTimeValue(i) * 1000, timescale: timescale)) else { throw failure() }
+                feedAudio()
+                progress(Double(i + 1) / Double(frames) * (readerOutput == nil ? 1 : 0.95))
+            }
+            input.markAsFinished()
+            while let ai = audioInput {
+                try Task.checkCancellation()
+                guard writer.status == .writing else { throw failure() }
+                feedAudio()
+                if audioInput != nil, !ai.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(2)) }
+            }
+            writer.endSession(atSourceTime: CMTime(value: CMTimeValue(frames) * 1000, timescale: timescale))
+        }
     }
 
-    static func retime(_ s: CMSampleBuffer, offset: CMTime) -> CMSampleBuffer? {
+    static func retime(_ s: CMSampleBuffer, by shift: CMTime) -> CMSampleBuffer? {
         var count: CMItemCount = 0
         CMSampleBufferGetSampleTimingInfoArray(s, entryCount: 0, arrayToFill: nil, entriesNeededOut: &count)
         var info = [CMSampleTimingInfo](repeating: CMSampleTimingInfo(), count: count)
         CMSampleBufferGetSampleTimingInfoArray(s, entryCount: count, arrayToFill: &info, entriesNeededOut: &count)
-        for i in 0..<info.count { info[i].presentationTimeStamp = info[i].presentationTimeStamp - offset; info[i].decodeTimeStamp = .invalid }
+        for i in 0..<info.count { info[i].presentationTimeStamp = info[i].presentationTimeStamp + shift; info[i].decodeTimeStamp = .invalid }
         var out: CMSampleBuffer?
         CMSampleBufferCreateCopyWithNewTiming(allocator: nil, sampleBuffer: s, sampleTimingEntryCount: count, sampleTimingArray: &info, sampleBufferOut: &out)
         return out
+    }
+}
+
+/// Exact frames for export. Keeps one image generator per file, so consecutive frames don't
+/// reopen the movie each time.
+final class VideoFrameSource: Sendable {
+    private struct Generator: @unchecked Sendable { let value: AVAssetImageGenerator } // configured once, then only asked for images
+    private let generators = Mutex<[URL: Generator]>([:])
+
+    func frame(url: URL, time: Double) async throws -> CGImage {
+        let gen = generators.withLock { g -> Generator in
+            if let x = g[url] { return x }
+            let x = Generator(value: VideoCodec.exactGenerator(url: url))
+            g[url] = x
+            return x
+        }
+        return try await gen.value.image(at: CMTime(seconds: max(0, time), preferredTimescale: 90_000)).image
     }
 }
 
@@ -203,5 +286,13 @@ public final class VideoFrameCache: Sendable {
     }
 
     public func clearFailures() { state.withLock { $0.failed.removeAll() } }
+    /// Drops the frames of a closed document's videos.
+    func remove(_ id: AssetID) {
+        state.withLock { s in
+            s.order.removeAll { $0.hasPrefix("\(id):") }
+            for k in s.frames.keys where k.hasPrefix("\(id):") { s.frames[k] = nil }
+            s.failed.remove(id)
+        }
+    }
     public func removeAll() { state.withLock { $0 = State() } }
 }

@@ -146,11 +146,13 @@ struct TimelineBar: View {
 
     func play() {
         state.isPlaying = true
-        let fps = min(state.model.canvas.frameRate, 30)
+        let fps = min(max(state.model.canvas.frameRate, 1), 30)
         let start = Date(), t0 = state.timelineTime
         startAudio(at: t0)
         timer = Timer.scheduledTimer(withTimeInterval: 1 / fps, repeats: true) { _ in
             MainActor.assumeIsolated {
+                // Closing the window ends playback without this view disappearing first.
+                guard state.isPlaying else { stop(); return }
                 var t = t0 + Date().timeIntervalSince(start)
                 if t > duration { t = t.truncatingRemainder(dividingBy: duration) }
                 state.timelineTime = t

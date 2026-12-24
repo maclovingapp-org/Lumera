@@ -2,6 +2,7 @@ import Foundation
 import CoreGraphics
 import CoreImage
 import Accelerate
+import Synchronization
 
 /// A sparse, tiled raster. Missing tiles are implicitly filled with `defaultValue`
 /// (transparent for color layouts; 0 = hidden or 255 = revealed for masks).
@@ -13,13 +14,18 @@ public struct RasterImage: Sendable {
     public let layout: PixelLayout
     public var defaultValue: UInt8
     public private(set) var tiles: [TileKey: TileBuffer]
-    /// Bumped on every structural or pixel mutation performed through this value.
+    /// Changes on every structural or pixel mutation performed through this value. Revisions are
+    /// unique in the process, so caches can't confuse two documents that share raster IDs
+    /// (a saved copy, a reverted document) or an undone state with a new one.
     public private(set) var revision: UInt64
+
+    private static let revisionCounter = Atomic<UInt64>(1)
+    private static func nextRevision() -> UInt64 { revisionCounter.add(1, ordering: .relaxed).newValue }
 
     public init(width: Int, height: Int, layout: PixelLayout, defaultValue: UInt8 = 0) {
         self.width = max(1, width); self.height = max(1, height)
         self.layout = layout; self.defaultValue = defaultValue
-        tiles = [:]; revision = 0
+        tiles = [:]; revision = Self.nextRevision()
     }
 
     public var bounds: IntRect { IntRect(x: 0, y: 0, width: width, height: height) }
@@ -35,20 +41,20 @@ public struct RasterImage: Sendable {
     /// Replaces (or removes, when nil) a tile. Used by undo and file loading.
     public mutating func setTile(_ key: TileKey, _ tile: TileBuffer?) {
         tiles[key] = tile
-        revision &+= 1
+        revision = Self.nextRevision()
     }
 
     /// Returns a tile that may be mutated, copying frozen tiles and allocating missing ones.
     public mutating func writableTile(_ key: TileKey) -> TileBuffer {
-        if let t = tiles[key], !t.isFrozen { revision &+= 1; return t }
+        if let t = tiles[key], !t.isFrozen { revision = Self.nextRevision(); return t }
         let t = tiles[key]?.copy() ?? TileBuffer(layout: layout, fill: layout == .gray8 ? defaultValue : 0)
         tiles[key] = t
-        revision &+= 1
+        revision = Self.nextRevision()
         return t
     }
 
     /// Marks that pixel data changed through a previously obtained writable tile.
-    public mutating func touch() { revision &+= 1 }
+    public mutating func touch() { revision = Self.nextRevision() }
 
     /// Freezes every tile so this value can be retained safely (undo, save snapshots).
     public func freezeAll() { for t in tiles.values { t.freeze() } }
@@ -60,7 +66,7 @@ public struct RasterImage: Sendable {
             let empty = layout == .gray8 ? t.isUniform(defaultValue) : t.isTransparent
             if empty { tiles[k] = nil; removed = true }
         }
-        if removed { revision &+= 1 }
+        if removed { revision = Self.nextRevision() }
     }
 
     /// Bounding box of non-default content (tile-accurate refined to pixels).
@@ -161,7 +167,7 @@ public struct RasterImage: Sendable {
                 }
             }
         }
-        revision &+= 1
+        revision = Self.nextRevision()
     }
 
     private static func regionIsDefault(_ src: UnsafeRawPointer, buf: PixelBuffer, rect: IntRect, origin: (x: Int, y: Int), layout: PixelLayout, defaultValue: UInt8) -> Bool {
@@ -191,8 +197,7 @@ public struct RasterImage: Sendable {
     public init(cgImage: CGImage, layout: PixelLayout, colorSpace: CGColorSpace) {
         self.init(width: cgImage.width, height: cgImage.height, layout: layout)
         var buf = PixelBuffer(width: cgImage.width, height: cgImage.height, layout: layout)
-        buf.draw { ctx in ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height)) }
-        _ = colorSpace
+        buf.draw(colorSpace: colorSpace) { ctx in ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height)) }
         write(buf, at: (0, 0))
     }
 

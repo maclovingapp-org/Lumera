@@ -47,8 +47,11 @@ public struct IntRect: Hashable, Codable, Sendable {
 
     public init(enclosing r: CGRect) {
         guard !r.isNull, !r.isInfinite, r.width.isFinite, r.height.isFinite else { self = .zero; return }
-        let x0 = Int(floor(r.minX)), y0 = Int(floor(r.minY))
-        let x1 = Int(ceil(r.maxX)), y1 = Int(ceil(r.maxY))
+        guard r.minX.isFinite, r.minY.isFinite else { self = .zero; return }
+        // Far beyond any canvas, yet safe to convert and to do arithmetic with.
+        func clamp(_ v: CGFloat) -> Int { Int(min(max(v, -1e9), 1e9)) }
+        let x0 = clamp(floor(r.minX)), y0 = clamp(floor(r.minY))
+        let x1 = clamp(ceil(r.maxX)), y1 = clamp(ceil(r.maxY))
         self.init(x: x0, y: y0, width: max(0, x1 - x0), height: max(0, y1 - y0))
     }
 

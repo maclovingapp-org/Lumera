@@ -23,16 +23,18 @@ public enum RawCodec {
         }
         let size = f.nativeSize
         var meta = CameraMetadata()
+        // Manual lenses can report 0/0, which can't be saved in a document.
+        func finite(_ v: Double) -> Double? { v.isFinite ? v : nil }
         if let src = CGImageSourceCreateWithURL(url as CFURL, nil), let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any] {
             let tiff = p[kCGImagePropertyTIFFDictionary as String] as? [String: Any] ?? [:]
             let exif = p[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
             meta.make = tiff[kCGImagePropertyTIFFMake as String] as? String
             meta.model = tiff[kCGImagePropertyTIFFModel as String] as? String
             meta.lens = exif[kCGImagePropertyExifLensModel as String] as? String
-            meta.iso = (exif[kCGImagePropertyExifISOSpeedRatings as String] as? [Double])?.first
-            meta.exposureTime = exif[kCGImagePropertyExifExposureTime as String] as? Double
-            meta.fNumber = exif[kCGImagePropertyExifFNumber as String] as? Double
-            meta.focalLength = exif[kCGImagePropertyExifFocalLength as String] as? Double
+            meta.iso = (exif[kCGImagePropertyExifISOSpeedRatings as String] as? [Double])?.first.flatMap(finite)
+            meta.exposureTime = (exif[kCGImagePropertyExifExposureTime as String] as? Double).flatMap(finite)
+            meta.fNumber = (exif[kCGImagePropertyExifFNumber as String] as? Double).flatMap(finite)
+            meta.focalLength = (exif[kCGImagePropertyExifFocalLength as String] as? Double).flatMap(finite)
         }
         return (size, meta)
     }
@@ -52,6 +54,9 @@ public enum RawCodec {
 
     /// Developed images cached by (asset, settings, scale). CIImage is immutable and thread-safe.
     private static let cache = Mutex<[String: CIImage]>([:])
+
+    /// Forgets developed images of an asset whose file was replaced or closed.
+    static func invalidate(_ id: AssetID) { cache.withLock { c in for k in c.keys where k.hasPrefix("\(id):") { c[k] = nil } } }
 
     /// Develops a RAW asset with settings into a y-down CIImage in layer-local pixels.
     public static func develop(url: URL, assetID: AssetID, settings s: RawSettings, draftScale: Double) -> CIImage? {

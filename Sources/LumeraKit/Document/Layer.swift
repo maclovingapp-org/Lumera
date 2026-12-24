@@ -60,6 +60,12 @@ public struct LiquifyField: Codable, Hashable, Sendable {
     }
 
     public var isIdentity: Bool { offsets.allSatisfy { $0 == 0 } }
+
+    /// False when a damaged file declares a grid its arrays don't fill.
+    var isValid: Bool {
+        columns >= 2 && rows >= 2 && columns <= 100_000 && rows <= 100_000 && offsets.count == columns * rows * 2 && freeze.count == columns * rows
+            && extent.width > 0 && extent.height > 0
+    }
 }
 
 /// A node in the layer tree. Layers are small value records; heavy pixel data lives in

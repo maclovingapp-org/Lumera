@@ -95,7 +95,7 @@ public enum DocumentImporter {
             m.perform("Import") { _ = addLayers(content, to: m, name: name, sourceURL: sourceURL, link: false, at: .zero) }
             if let exif = f.metadata["{Exif}"] as? [String: Any] {
                 var md = m.metadata
-                for (k, v) in exif { if let s = v as? String { md.sourceEXIF[k] = .string(s) } else if let d = v as? Double { md.sourceEXIF[k] = .number(d) } }
+                for (k, v) in exif { if let s = v as? String { md.sourceEXIF[k] = .string(s) } else if let d = v as? Double, d.isFinite { md.sourceEXIF[k] = .number(d) } }
                 m.perform("Metadata") { m.setMetadata(md) }
             }
             m.clearHistory()
@@ -118,8 +118,8 @@ public enum DocumentImporter {
             return m
         case .pdf(_, let pages):
             let size = pages.first?.size ?? CGSize(width: 612, height: 792)
-            let scale = 150.0 / 72.0
-            let m = DocumentModel(canvas: CanvasSpec(width: Int(size.width * scale), height: Int(size.height * scale), resolution: 150))
+            let scale = min(150.0 / 72.0, Double(RenderDevice.shared.maxCanvasDimension) / max(size.width, size.height, 1))
+            let m = DocumentModel(canvas: CanvasSpec(width: max(1, Int(size.width * scale)), height: max(1, Int(size.height * scale)), resolution: 150))
             m.perform("Import") { _ = addLayers(content, to: m, name: name, sourceURL: sourceURL, link: false, at: .zero) }
             m.clearHistory()
             return m
@@ -147,7 +147,9 @@ public enum DocumentImporter {
         } else {
             let filename = url?.lastPathComponent ?? "\(name).bin"
             if let data {
-                model.assetStore.set(data.count > 32 << 20 ? .file(stage(data, name: filename)) : .data(data), for: id)
+                // Large files are kept on disk; if that fails (a full disk), memory still has them.
+                let staged = data.count > 32 << 20 ? try? stage(data, name: filename) : nil
+                model.assetStore.set(staged.map { .file($0) } ?? .data(data), for: id)
             } else if let url {
                 model.assetStore.set(.file(DocumentPackage.stageAsset(url, id: id)), for: id)
             }
@@ -158,11 +160,9 @@ public enum DocumentImporter {
         return id
     }
 
-    static func stage(_ data: Data, name: String) -> URL {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("LumeraAssets", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let u = dir.appendingPathComponent("\(UUID().uuidString)-\(name)")
-        try? data.write(to: u)
+    static func stage(_ data: Data, name: String) throws -> URL {
+        let u = try AssetStaging.newFile(named: name)
+        try data.write(to: u)
         return u
     }
 
@@ -356,6 +356,7 @@ public enum DocumentImporter {
         rec.storage = .linked(bookmark: bm, lastKnownPath: url.path, fileSize: Int64(vals?.fileSize ?? 0), modified: vals?.contentModificationDate)
         m.assetStore.forgetResolvedLink(assetID)
         AssetImageCache.shared.invalidate(assetID)
+        RawCodec.invalidate(assetID)
         VideoFrameCache.shared.clearFailures()
         m.perform(String(localized: "Relink")) { m.setAsset(rec, id: assetID) }
     }

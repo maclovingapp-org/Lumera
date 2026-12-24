@@ -87,6 +87,13 @@ final class LumeraDocument: NSDocument {
         }
     }
 
+    override func close() {
+        super.close()
+        guard let m = model else { return }
+        EditorCommands.reselectBuffer[ObjectIdentifier(m)] = nil
+        RenderCache.release(m.snapshot())
+    }
+
     // MARK: Saving
 
     override func save(to url: URL, ofType typeName: String, for saveOperation: NSDocument.SaveOperationType, completionHandler: @escaping ((any Error)?) -> Void) {

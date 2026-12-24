@@ -297,9 +297,11 @@ final class CanvasView: MTKView {
     func updateAntsTimer() {
         let need = state.model.selection != nil && state.selectMask == nil && !state.quickMask && !AccessibilityPrefs.reduceMotion
         if need && antsTimer == nil {
-            antsTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
+            antsTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] timer in
+                guard let self else { timer.invalidate(); return } // the document was closed
                 MainActor.assumeIsolated {
-                    guard let self else { return }
+                    // Nothing to animate while the window is hidden or covered.
+                    guard self.window?.occlusionState.contains(.visible) == true else { return }
                     self.antsPhase += 2 * self.backing
                     self.needsDisplay = true
                 }

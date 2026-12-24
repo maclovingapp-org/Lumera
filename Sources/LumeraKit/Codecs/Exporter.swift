@@ -182,10 +182,40 @@ public enum Exporter {
         }
     }
 
+    /// Items that cover part of the canvas, each scale once, with the file name each one gets.
+    /// Names are unique within the export, ignoring case as the Mac's file system does.
+    static func imagePlan(_ items: [Item], _ o: ExportOptions) -> [(item: Item, scale: Double, file: String)] {
+        var scales: [Double] = []
+        for s in o.width != nil ? [1.0] : o.scales where !scales.contains(s) { scales.append(s) }
+        var used = Set<String>()
+        var out: [(Item, Double, String)] = []
+        for item in items where !item.rect.isNull && item.rect.width >= 1 && item.rect.height >= 1 {
+            for s in scales {
+                let suffix = (o.scales.count > 1 || s != 1) && o.fileNameSuffixForScale && o.width == nil ? "@\(s == s.rounded() ? String(Int(s)) : String(s))x" : ""
+                let name = sanitize(item.name)
+                var file = "\(name)\(suffix).\(o.format.fileExtension)", n = 2
+                while !used.insert(file.lowercased()).inserted { file = "\(name) \(n)\(suffix).\(o.format.fileExtension)"; n += 1 }
+                out.append((item, s, file))
+            }
+        }
+        return out
+    }
+
+    /// The files an export will write, so the app can ask before replacing existing ones.
+    public static func plannedFileNames(_ snap: DocumentSnapshot, options o: ExportOptions, baseName: String, selectedLayers: [LayerID] = []) -> [String] {
+        switch o.format {
+        case .pdf, .svg, .psd, .mp4, .mov, .animatedGIF: return ["\(sanitize(baseName)).\(o.format.fileExtension)"]
+        default: return imagePlan(items(snap, o, baseName: sanitize(baseName), selected: selectedLayers), o).map(\.file)
+        }
+    }
+
     static func sanitize(_ s: String) -> String {
         let bad = CharacterSet(charactersIn: "/:\\?%*|\"<>")
         let cleaned = s.components(separatedBy: bad).joined(separator: "-").trimmingCharacters(in: .whitespaces)
-        return cleaned.isEmpty ? "Untitled" : String(cleaned.prefix(200))
+        // Leave room in the 255-byte limit of a file name for a scale suffix and the extension.
+        var short = String(cleaned.prefix(200))
+        while short.utf8.count > 220 { short.removeLast() }
+        return short.isEmpty ? "Untitled" : short
     }
 
     /// Renders an item at a scale into a CGImage in the export color space.
@@ -249,7 +279,15 @@ public enum Exporter {
             try write(data, "\(sanitize(baseName)).psd")
         case .mp4, .mov:
             let url = directory.appendingPathComponent("\(sanitize(baseName)).\(o.format.fileExtension)")
-            try await exportVideo(snap, o, to: url, progress: progress)
+            // Write next to the destination first: a failed or cancelled export leaves an existing file alone.
+            let fm = FileManager.default
+            let tmpDir = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: url, create: true)
+            defer { try? fm.removeItem(at: tmpDir) }
+            let tmp = tmpDir.appendingPathComponent(url.lastPathComponent)
+            do {
+                try await exportVideo(snap, o, to: tmp, progress: progress)
+                if fm.fileExists(atPath: url.path) { _ = try fm.replaceItemAt(url, withItemAt: tmp) } else { try fm.moveItem(at: tmp, to: url) }
+            } catch { throw DocumentPackage.mapWriteError(error) }
             files.append(url)
             bytes += (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         case .animatedGIF:
@@ -257,18 +295,18 @@ public enum Exporter {
             let data = try ImageCodec.encode(frames, options: .init(type: .gif, includeMetadata: false), frameDelay: o.gifFrameDelay)
             try write(data, "\(sanitize(baseName)).gif")
         default:
-            let total = Double(items.count * max(1, o.scales.count))
-            var done = 0.0
-            for item in items {
-                for s in (o.width != nil ? [1.0] : o.scales) {
-                    try Task.checkCancellation()
+            let plan = imagePlan(items, o)
+            guard !plan.isEmpty else { throw LumeraError.nothingToOperateOn(detail: String(localized: "The export regions are outside the canvas.")) }
+            for (i, entry) in plan.enumerated() {
+                let (item, s, file) = entry
+                try Task.checkCancellation()
+                try autoreleasepool {
                     guard let cg = renderImage(snap, item, scale: s, o) else { throw LumeraError.renderFailed(detail: String(localized: "The image could not be rendered.")) }
                     let data = try ImageCodec.encode([cg], options: .init(type: o.format.utType, quality: o.quality, includeMetadata: o.includeMetadata, metadata: meta,
                                                                           dpi: snap.canvas.resolution * s, progressive: o.progressive))
-                    let suffix = (o.scales.count > 1 || s != 1) && o.fileNameSuffixForScale && o.width == nil ? "@\(s == s.rounded() ? String(Int(s)) : String(s))x" : ""
-                    try write(data, "\(sanitize(item.name))\(suffix).\(o.format.fileExtension)")
-                    done += 1; progress(done / total)
+                    try write(data, file)
                 }
+                progress(Double(i + 1) / Double(plan.count))
             }
         }
         progress(1)
@@ -307,13 +345,13 @@ public enum Exporter {
         return d
     }
 
-    static func videoFrames(_ snap: DocumentSnapshot, at t: Double) async -> [AssetID: CGImage] {
+    static func videoFrames(_ snap: DocumentSnapshot, at t: Double, source: VideoFrameSource) async -> [AssetID: CGImage] {
         var out: [AssetID: CGImage] = [:]
         for l in snap.layers.values where l.isVisible {
             guard case .video(let v) = l.content, let rec = snap.assets[v.asset], let st = v.sourceTime(forTimeline: t) else { continue }
             guard let url = try? snap.assetStore.fileURL(for: rec) else { continue }
             let accessing = url.startAccessingSecurityScopedResource()
-            if let img = try? await VideoCodec.frame(url: url, time: st) { out[v.asset] = img }
+            if let img = try? await source.frame(url: url, time: st) { out[v.asset] = img }
             if accessing { url.stopAccessingSecurityScopedResource() }
         }
         return out
@@ -342,33 +380,35 @@ public enum Exporter {
         let fps = 1 / max(o.gifFrameDelay, 0.02)
         let count = min(600, max(1, Int(duration * fps)))
         var out: [CGImage] = []
+        let source = VideoFrameSource()
         for i in 0..<count {
             try Task.checkCancellation()
             let t = Double(i) / fps
-            let frames = await videoFrames(snap, at: t)
+            let frames = await videoFrames(snap, at: t, source: source)
             if let f = renderFrame(snap, o, time: t, frames: frames) { out.append(f) }
         }
         return out
     }
 
     static func exportVideo(_ snap: DocumentSnapshot, _ o: ExportOptions, to url: URL, progress: @escaping @Sendable (Double) -> Void) async throws {
-        let duration = max(timelineDuration(snap), 1 / o.frameRate)
+        let duration = max(timelineDuration(snap), 1 / max(o.frameRate, 1))
         var settings = VideoCodec.ExportSettings(duration: duration)
         settings.codec = VideoCodec.Codec(rawValue: o.videoCodec) ?? .h264
         settings.fileType = o.format == .mov ? .mov : .mp4
-        settings.frameRate = o.frameRate
+        settings.frameRate = max(o.frameRate, 1)
         settings.includeAudio = o.includeAudio
         // Audio comes from the top-most unmuted video layer at normal speed.
-        var audio: (URL, Double)?
+        var audio: VideoCodec.AudioSource?
         for l in snap.allLayersRenderOrder.reversed() where l.isVisible {
             if case .video(let v) = l.content, !v.isMuted, abs(v.playbackRate - 1) < 0.001, let rec = snap.assets[v.asset], let u = try? snap.assetStore.fileURL(for: rec) {
-                audio = (u, v.inPoint); break
+                audio = .init(url: u, start: v.inPoint, timelineStart: v.timelineStart, duration: v.trimmedDuration, volume: v.volume); break
             }
         }
         let s = o.scales.first ?? 1
         let size = CGSize(width: CGFloat(snap.canvas.width) * s, height: CGFloat(snap.canvas.height) * s)
-        try await VideoCodec.export(to: url, size: size, settings: settings, audioSource: audio.map { (url: $0.0, start: $0.1) }, progress: progress) { t in
-            let frames = await videoFrames(snap, at: t)
+        let source = VideoFrameSource()
+        try await VideoCodec.export(to: url, size: size, settings: settings, audioSource: audio, progress: progress) { t in
+            let frames = await videoFrames(snap, at: t, source: source)
             guard let img = renderFrame(snap, o, time: t, frames: frames) else { throw LumeraError.renderFailed(detail: "frame \(t)") }
             return img
         }

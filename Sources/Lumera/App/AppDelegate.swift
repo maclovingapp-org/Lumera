@@ -42,7 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         macloving = Macloving(appSlug: "lumera")
         NSApp.servicesProvider = ServicesProvider()
         // Warm up GPU kernels off the main thread so the first render is instant.
-        Task.detached(priority: .utility) { Kernels.warmUp(); _ = RenderDevice.shared.device }
+        Task.detached(priority: .utility) { Kernels.warmUp(); _ = RenderDevice.shared.device; AssetStaging.removeLeftovers() }
         let qa = QAHarness.runIfRequested()
         if !qa && NSDocumentController.shared.documents.isEmpty {
             showWelcome()

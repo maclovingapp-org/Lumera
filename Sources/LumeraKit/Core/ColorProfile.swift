@@ -64,7 +64,8 @@ public enum ColorProfile: Codable, Hashable, Sendable, Identifiable {
     /// RGB space used for pixel storage (grayscale documents still store RGBA tiles).
     public var storageColorSpace: CGColorSpace {
         let cs = cgColorSpace
-        if cs.model == .rgb { return cs }
+        // Input-only profiles (some scanners and cameras) can't be drawn into.
+        if cs.model == .rgb && cs.supportsOutput { return cs }
         return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     }
 

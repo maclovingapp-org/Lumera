@@ -159,6 +159,8 @@ public enum SVGCodec {
         var count = 0
         while let c = scanner.nextCommand(current: cmd) {
             count += 1
+            // Only a new command may follow a closed path; "Z 5" would otherwise repeat forever.
+            if cmd == "Z" || cmd == "z", !scanner.readCommand { throw LumeraError.malformedInput(format: "SVG", detail: "path data") }
             if count > maxPathCommands { throw LumeraError.malformedInput(format: "SVG", detail: String(localized: "path too complex")) }
             cmd = c
             let rel = c.isLowercase
@@ -247,59 +249,70 @@ public enum SVGCodec {
     }
 
     struct PathScanner {
-        let chars: [Character]
+        let chars: [UInt8]
         var i = 0
-        init(_ s: String) { chars = Array(s) }
-        mutating func skipSeparators() { while i < chars.count, chars[i] == " " || chars[i] == "," || chars[i] == "\n" || chars[i] == "\t" || chars[i] == "\r" { i += 1 } }
+        /// Whether the last command was written out rather than repeated implicitly.
+        var readCommand = false
+        init(_ s: String) { chars = Array(s.utf8) }
+        mutating func skipSeparators() { while i < chars.count, chars[i] == 0x20 || chars[i] == 0x2C || chars[i] == 0x0A || chars[i] == 0x09 || chars[i] == 0x0D { i += 1 } }
         mutating func nextCommand(current: Character) -> Character? {
             skipSeparators()
             guard i < chars.count else { return nil }
-            let c = chars[i]
-            if c.isLetter && c != "e" && c != "E" { i += 1; return c }
+            let c = chars[i], letter = c | 0x20
+            readCommand = letter >= 0x61 && letter <= 0x7A && letter != 0x65 // a letter other than e
+            if readCommand { i += 1; return Character(Unicode.Scalar(c)) }
             // Implicit repetition of the previous command.
             return current == " " ? nil : current
         }
         mutating func number() -> CGFloat? {
             skipSeparators()
-            var s = ""
+            let start = i
             var seenDot = false, seenExp = false
-            if i < chars.count, chars[i] == "-" || chars[i] == "+" { s.append(chars[i]); i += 1 }
+            if i < chars.count, chars[i] == 0x2D || chars[i] == 0x2B { i += 1 }
             while i < chars.count {
                 let c = chars[i]
-                if c.isNumber { s.append(c); i += 1 }
-                else if c == "." && !seenDot && !seenExp { seenDot = true; s.append(c); i += 1 }
-                else if (c == "e" || c == "E") && !seenExp { seenExp = true; s.append(c); i += 1; if i < chars.count, chars[i] == "-" || chars[i] == "+" { s.append(chars[i]); i += 1 } }
+                if c >= 0x30 && c <= 0x39 { i += 1 }
+                else if c == 0x2E && !seenDot && !seenExp { seenDot = true; i += 1 }
+                else if c | 0x20 == 0x65 && !seenExp { seenExp = true; i += 1; if i < chars.count, chars[i] == 0x2D || chars[i] == 0x2B { i += 1 } }
                 else { break }
             }
-            guard let v = Double(s), v.isFinite, abs(v) < 1e9 else { return nil }
+            guard i > start, let v = Double(String(decoding: chars[start..<i], as: UTF8.self)), v.isFinite, abs(v) < 1e9 else { return nil }
             return CGFloat(v)
         }
         mutating func flag() -> Bool? {
             skipSeparators()
             guard i < chars.count else { return nil }
             let c = chars[i]; i += 1
-            return c == "1" ? true : (c == "0" ? false : nil)
+            return c == 0x31 ? true : (c == 0x30 ? false : nil)
         }
     }
 
     // MARK: Values
 
+    /// A number an SVG attribute may hold. Swift also parses "nan" and "inf", which no document can use or save.
+    static func number(_ s: some StringProtocol) -> Double? {
+        guard let v = Double(s), v.isFinite, abs(v) < 1e12 else { return nil }
+        return v
+    }
+
     static func length(_ s: String?, relativeTo ref: CGFloat = 0) -> CGFloat? {
         guard var t = s?.trimmingCharacters(in: .whitespaces), !t.isEmpty else { return nil }
         var mult: CGFloat = 1
         let units: [(String, CGFloat)] = [("px", 1), ("pt", 4.0 / 3.0), ("pc", 16), ("mm", 96 / 25.4), ("cm", 96 / 2.54), ("in", 96), ("em", 16), ("ex", 8)]
-        if t.hasSuffix("%") { t.removeLast(); guard let v = Double(t) else { return nil }; return CGFloat(v) / 100 * ref }
+        if t.hasSuffix("%") { t.removeLast(); guard let v = number(t) else { return nil }; return CGFloat(v) / 100 * ref }
         for (u, m) in units where t.hasSuffix(u) { t.removeLast(u.count); mult = m; break }
-        guard let v = Double(t), v.isFinite else { return nil }
+        guard let v = number(t) else { return nil }
         return CGFloat(v) * mult
     }
+
+    static func isUsable(_ t: CGAffineTransform) -> Bool { [t.a, t.b, t.c, t.d, t.tx, t.ty].allSatisfy { $0.isFinite && abs($0) < 1e12 } }
 
     static func transform(_ s: String?) -> CGAffineTransform {
         guard let s else { return .identity }
         var t = CGAffineTransform.identity
         let pattern = /(matrix|translate|scale|rotate|skewX|skewY)\s*\(([^)]*)\)/
         for m in s.matches(of: pattern) {
-            let args = m.2.split(whereSeparator: { $0 == "," || $0 == " " }).compactMap { Double($0) }.map { CGFloat($0) }
+            let args = m.2.split(whereSeparator: { $0 == "," || $0.isWhitespace }).compactMap { number($0) }.map { CGFloat($0) }
             var n = CGAffineTransform.identity
             switch m.1 {
             case "matrix" where args.count == 6: n = CGAffineTransform(a: args[0], b: args[1], c: args[2], d: args[3], tx: args[4], ty: args[5])
@@ -316,7 +329,7 @@ public enum SVGCodec {
             // SVG applies the list left-to-right to the coordinate system: T = T1 · T2 …
             t = n.concatenating(t)
         }
-        return t
+        return isUsable(t) ? t : .identity
     }
 
     static let namedColors: [String: String] = [
@@ -339,8 +352,8 @@ public enum SVGCodec {
             let inner = t.drop { $0 != "(" }.dropFirst().prefix { $0 != ")" }
             let parts = inner.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
             guard parts.count >= 3 else { return nil }
-            func comp(_ p: String) -> Double { p.hasSuffix("%") ? (Double(p.dropLast()) ?? 0) / 100 : (Double(p) ?? 0) / 255 }
-            let a = parts.count > 3 ? (Double(parts[3]) ?? 1) : 1
+            func comp(_ p: String) -> Double { p.hasSuffix("%") ? (number(p.dropLast()) ?? 0) / 100 : (number(p) ?? 0) / 255 }
+            let a = parts.count > 3 ? (number(parts[3]) ?? 1) : 1
             return LColor(red: comp(parts[0]), green: comp(parts[1]), blue: comp(parts[2]), alpha: min(max(a, 0), 1))
         }
         return nil
@@ -361,7 +374,11 @@ public enum SVGCodec {
         var defs: [String] = []
         var gradCount = 0
         func esc(_ s: String) -> String { s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;") }
-        func num(_ v: CGFloat) -> String { let d = Double(v); return d == d.rounded() ? String(Int(d)) : String(format: "%.3f", d) }
+        func num(_ v: CGFloat, _ digits: Int = 3) -> String {
+            let d = Double(v)
+            guard d.isFinite, abs(d) < 1e15 else { return "0" }
+            return d == d.rounded() ? String(Int(d)) : String(format: "%.\(digits)f", d)
+        }
         func colorStr(_ c: LColor) -> String { String(format: "#%02x%02x%02x", Int(min(max(c.red, 0), 1) * 255 + 0.5), Int(min(max(c.green, 0), 1) * 255 + 0.5), Int(min(max(c.blue, 0), 1) * 255 + 0.5)) }
         func paintAttr(_ p: Paint, bounds: CGRect) -> (String, Double) {
             switch p {
@@ -399,7 +416,7 @@ public enum SVGCodec {
             return out
         }
         func matrix(_ t: CGAffineTransform) -> String {
-            t.isIdentity ? "" : " transform=\"matrix(\(num(t.a)) \(num(t.b)) \(num(t.c)) \(num(t.d)) \(num(t.tx)) \(num(t.ty)))\""
+            t.isIdentity ? "" : " transform=\"matrix(\(num(t.a, 8)) \(num(t.b, 8)) \(num(t.c, 8)) \(num(t.d, 8)) \(num(t.tx)) \(num(t.ty)))\""
         }
         func blend(_ m: BlendMode) -> String {
             let map: [BlendMode: String] = [.multiply: "multiply", .screen: "screen", .overlay: "overlay", .darken: "darken", .lighten: "lighten",
@@ -532,28 +549,29 @@ final class SVGParserDelegate: NSObject, XMLParserDelegate {
         }
         var style = stack.last?.style ?? Style()
         if let v = attrs["fill"] { style.fill = v == "none" ? nil : v }
-        if let v = attrs["fill-opacity"], let d = Double(v) { style.fillOpacity = d }
+        if let v = attrs["fill-opacity"], let d = SVGCodec.number(v) { style.fillOpacity = d }
         if let v = attrs["fill-rule"] { style.fillRule = v }
         if let v = attrs["stroke"] { style.stroke = v == "none" ? nil : v }
         if let v = attrs["stroke-width"], let d = SVGCodec.length(v) { style.strokeWidth = Double(d) }
-        if let v = attrs["stroke-opacity"], let d = Double(v) { style.strokeOpacity = d }
+        if let v = attrs["stroke-opacity"], let d = SVGCodec.number(v) { style.strokeOpacity = d }
         if let v = attrs["stroke-linecap"] { style.lineCap = v }
         if let v = attrs["stroke-linejoin"] { style.lineJoin = v }
-        if let v = attrs["stroke-dasharray"], v != "none" { style.dash = v.split(whereSeparator: { $0 == "," || $0 == " " }).compactMap { Double($0) } }
+        if let v = attrs["stroke-dasharray"], v != "none" { style.dash = v.split(whereSeparator: { $0 == "," || $0 == " " }).compactMap { SVGCodec.number($0) }.map { max(0, $0) }; if style.dash.allSatisfy({ $0 == 0 }) { style.dash = [] } }
         if let v = attrs["font-family"] { style.fontFamily = v }
         if let v = attrs["font-size"], let d = SVGCodec.length(v) { style.fontSize = Double(d) }
         if let v = attrs["font-weight"] { style.fontWeight = v }
         if let v = attrs["text-anchor"] { style.textAnchor = v }
         let own = SVGCodec.transform(attrs["transform"])
-        style.transform = own.concatenating(style.transform)
-        let opacity = attrs["opacity"].flatMap(Double.init) ?? 1
+        let combined = own.concatenating(style.transform)
+        if SVGCodec.isUsable(combined) { style.transform = combined }
+        let opacity = min(max(attrs["opacity"].flatMap { SVGCodec.number($0) } ?? 1, 0), 1)
         let inDefs = stack.last?.isDefs ?? false
 
         switch local {
         case "svg":
             if !sawSVGRoot {
                 sawSVGRoot = true
-                let vb = attrs["viewBox"]?.split(whereSeparator: { $0 == " " || $0 == "," }).compactMap { Double($0) }
+                let vb = attrs["viewBox"]?.split(whereSeparator: { $0 == "," || $0.isWhitespace }).compactMap { SVGCodec.number($0) }
                 let vbSize: (Double, Double)? = { if let v = vb, v.count == 4 { return (v[2], v[3]) }; return nil }()
                 let w = SVGCodec.length(attrs["width"], relativeTo: 100) ?? CGFloat(vbSize?.0 ?? 100)
                 let h = SVGCodec.length(attrs["height"], relativeTo: 100) ?? CGFloat(vbSize?.1 ?? 100)
@@ -563,6 +581,7 @@ final class SVGParserDelegate: NSObject, XMLParserDelegate {
                     viewBoxTransform = CGAffineTransform(translationX: -CGFloat(vb[0]), y: -CGFloat(vb[1])).concatenating(CGAffineTransform(scaleX: s, y: s))
                         .concatenating(CGAffineTransform(translationX: (size.width - CGFloat(vb[2]) * s) / 2, y: (size.height - CGFloat(vb[3]) * s) / 2))
                 }
+                if !SVGCodec.isUsable(viewBoxTransform) { viewBoxTransform = .identity }
                 style.transform = own.concatenating(viewBoxTransform)
             }
             stack.append(Frame(style: style, id: attrs["id"], opacity: opacity, children: [], isDefs: false, name: local))
@@ -590,10 +609,10 @@ final class SVGParserDelegate: NSObject, XMLParserDelegate {
             stack.append(Frame(style: style, id: id, opacity: 1, children: [], isDefs: true, name: local))
         case "stop":
             guard var g = currentGradient else { break }
-            var off = attrs["offset"].map { $0.hasSuffix("%") ? (Double($0.dropLast()) ?? 0) / 100 : (Double($0) ?? 0) } ?? 0
+            var off = attrs["offset"].map { $0.hasSuffix("%") ? (SVGCodec.number($0.dropLast()) ?? 0) / 100 : (SVGCodec.number($0) ?? 0) } ?? 0
             off = min(max(off, 0), 1)
             var c = SVGCodec.color(attrs["stop-color"]) ?? .black
-            if let o = attrs["stop-opacity"].flatMap(Double.init) { c.alpha *= o }
+            if let o = attrs["stop-opacity"].flatMap({ SVGCodec.number($0) }) { c.alpha *= o }
             g.spec.stops.append(GradientStop(location: off, color: c))
             currentGradient = g
             stack.append(Frame(style: style, id: nil, opacity: 1, children: [], isDefs: true, name: local))
@@ -732,7 +751,7 @@ final class SVGParserDelegate: NSObject, XMLParserDelegate {
             guard r.width > 0, r.height > 0 else { return nil }
             var rx = SVGCodec.length(a["rx"]), ry = SVGCodec.length(a["ry"])
             if rx == nil { rx = ry }; if ry == nil { ry = rx }
-            let crx = min(rx ?? 0, r.width / 2), cry = min(ry ?? 0, r.height / 2)
+            let crx = max(0, min(rx ?? 0, r.width / 2)), cry = max(0, min(ry ?? 0, r.height / 2))
             return crx > 0 ? CGPath(roundedRect: r, cornerWidth: crx, cornerHeight: cry, transform: nil) : CGPath(rect: r, transform: nil)
         case "circle":
             let r = L("r", min(size.width, size.height)); guard r > 0 else { return nil }
@@ -743,7 +762,7 @@ final class SVGParserDelegate: NSObject, XMLParserDelegate {
         case "line":
             let p = CGMutablePath(); p.move(to: CGPoint(x: L("x1"), y: L("y1"))); p.addLine(to: CGPoint(x: L("x2"), y: L("y2"))); return p
         case "polyline", "polygon":
-            let nums = (a["points"] ?? "").split(whereSeparator: { $0 == " " || $0 == "," || $0 == "\n" }).compactMap { Double($0) }
+            let nums = (a["points"] ?? "").split(whereSeparator: { $0 == "," || $0.isWhitespace }).compactMap { SVGCodec.number($0) }
             guard nums.count >= 4 else { return nil }
             let p = CGMutablePath()
             p.addLines(between: stride(from: 0, to: nums.count - 1, by: 2).map { CGPoint(x: nums[$0], y: nums[$0 + 1]) })

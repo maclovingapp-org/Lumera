@@ -74,15 +74,17 @@ public struct CanvasSpec: Codable, Hashable, Sendable {
         guard width > 0, height > 0, width <= 100_000, height <= 100_000 else {
             throw DecodingError.dataCorruptedError(forKey: .width, in: c, debugDescription: "Invalid canvas size")
         }
-        resolution = try c.decodeIfPresent(Double.self, forKey: .resolution) ?? 72
+        // Values that would divide by zero or overflow later fall back to defaults.
+        func sane(_ v: Double?, _ range: ClosedRange<Double>, _ fallback: Double) -> Double { v.flatMap { range.contains($0) ? $0 : nil } ?? fallback }
+        resolution = sane(try c.decodeIfPresent(Double.self, forKey: .resolution), 0.1...60_000, 72)
         colorProfile = (try? c.decodeIfPresent(ColorProfile.self, forKey: .colorProfile)) ?? .sRGB
         bitDepth = (try? c.decodeIfPresent(BitDepth.self, forKey: .bitDepth)) ?? .eight
         blendingSpace = (try? c.decodeIfPresent(BlendingSpace.self, forKey: .blendingSpace)) ?? .perceptual
         guides = (try? c.decodeIfPresent([Guide].self, forKey: .guides)) ?? []
         grid = (try? c.decodeIfPresent(GridSettings.self, forKey: .grid)) ?? GridSettings()
         printMarks = (try? c.decodeIfPresent(PrintMarks.self, forKey: .printMarks)) ?? PrintMarks()
-        timelineDuration = try c.decodeIfPresent(Double.self, forKey: .timelineDuration) ?? 0
-        frameRate = try c.decodeIfPresent(Double.self, forKey: .frameRate) ?? 30
+        timelineDuration = sane(try c.decodeIfPresent(Double.self, forKey: .timelineDuration), 0...1_000_000, 0)
+        frameRate = sane(try c.decodeIfPresent(Double.self, forKey: .frameRate), 0.1...1000, 30)
         slices = (try? c.decodeIfPresent([ExportSlice].self, forKey: .slices)) ?? []
     }
 
